@@ -3,7 +3,7 @@ package com.cptracker.config;
 import org.springframework.boot.context.properties.ConfigurationProperties;
 
 /**
- * Holds application limits and temporary storage settings from application.properties.
+ * Holds application limits, temporary storage settings, and platform API pacing settings.
  */
 @ConfigurationProperties(prefix = "tracker")
 public class TrackerProperties {
@@ -15,6 +15,9 @@ public class TrackerProperties {
     private int uploadRateLimit = 5;
     private int uploadRateWindowSeconds = 60;
     private int jobTtlMinutes = 15;
+    private String codeforcesApiBaseUrl = "https://codeforces.com/api";
+    private long codeforcesRequestDelayMs = 2100;
+    private int codeforcesContestCacheMinutes = 10;
 
     public String getTempDir() {
         return tempDir;
@@ -70,5 +73,29 @@ public class TrackerProperties {
 
     public void setJobTtlMinutes(int jobTtlMinutes) {
         this.jobTtlMinutes = jobTtlMinutes;
+    }
+
+    public String getCodeforcesApiBaseUrl() {
+        return codeforcesApiBaseUrl;
+    }
+
+    public void setCodeforcesApiBaseUrl(String codeforcesApiBaseUrl) {
+        this.codeforcesApiBaseUrl = codeforcesApiBaseUrl;
+    }
+
+    public long getCodeforcesRequestDelayMs() {
+        return codeforcesRequestDelayMs;
+    }
+
+    public void setCodeforcesRequestDelayMs(long codeforcesRequestDelayMs) {
+        this.codeforcesRequestDelayMs = codeforcesRequestDelayMs;
+    }
+
+    public int getCodeforcesContestCacheMinutes() {
+        return codeforcesContestCacheMinutes;
+    }
+
+    public void setCodeforcesContestCacheMinutes(int codeforcesContestCacheMinutes) {
+        this.codeforcesContestCacheMinutes = codeforcesContestCacheMinutes;
     }
 }

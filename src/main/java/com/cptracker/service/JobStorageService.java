@@ -7,6 +7,7 @@ import org.springframework.stereotype.Service;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.attribute.FileTime;
 import java.time.Instant;
 import java.time.temporal.ChronoUnit;
 import java.util.Comparator;
@@ -53,6 +54,33 @@ public class JobStorageService {
             return null;
         }
         return jobDir;
+    }
+
+    /**
+     * Returns the uploaded input.xlsx path for an existing job, or null if expired/missing.
+     */
+    public Path getInputFile(String jobId) {
+        Path jobDir = getJobDir(jobId);
+        if (jobDir == null) {
+            return null;
+        }
+        Path inputFile = jobDir.resolve("input.xlsx");
+        return Files.isRegularFile(inputFile) ? inputFile : null;
+    }
+
+    /**
+     * Updates the job directory timestamp so active long-running fetches do not expire mid-run.
+     */
+    public void touchJob(String jobId) {
+        Path jobDir = getJobDir(jobId);
+        if (jobDir == null) {
+            return;
+        }
+        try {
+            Files.setLastModifiedTime(jobDir, FileTime.from(Instant.now()));
+        } catch (IOException ignored) {
+            // Best-effort refresh.
+        }
     }
 
     /**

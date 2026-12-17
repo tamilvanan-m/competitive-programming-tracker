@@ -125,6 +125,34 @@ input[type="file"] {
   background: #fafcff;
 }
 
+input[type="date"],
+.select-input {
+  padding: 9px 12px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  font-size: 0.95rem;
+  background: #ffffff;
+  color: var(--text);
+}
+
+.select-input {
+  min-width: 280px;
+  max-width: 540px;
+  flex: 1;
+}
+
+.inline-controls {
+  display: flex;
+  align-items: flex-end;
+  gap: 12px;
+  flex-wrap: wrap;
+  margin-bottom: 16px;
+}
+
+.control-item .label-title {
+  margin-bottom: 6px;
+}
+
 .btn {
   display: inline-block;
   border: none;
@@ -160,7 +188,7 @@ input[type="file"] {
   color: var(--text);
 }
 
-.btn-secondary:hover {
+.btn-secondary:hover:not(:disabled) {
   background: #cbd5e1;
 }
 
@@ -186,6 +214,36 @@ input[type="file"] {
   background: var(--warn-bg);
   border: 1px solid var(--warn-border);
   color: var(--warn-text);
+}
+
+.progress-box {
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 14px 16px;
+  background: #f8fafc;
+  margin-bottom: 16px;
+}
+
+.progress-top {
+  display: flex;
+  justify-content: space-between;
+  font-weight: 600;
+  font-size: 0.9rem;
+  margin-bottom: 8px;
+}
+
+.progress-track {
+  width: 100%;
+  height: 12px;
+  background: #e2e8f0;
+  border-radius: 999px;
+  overflow: hidden;
+}
+
+.progress-fill {
+  height: 100%;
+  background: var(--primary);
+  transition: width 0.25s ease;
 }
 
 .summary-pills {
@@ -229,6 +287,10 @@ th {
   background: #fffdf4;
 }
 
+.row-error {
+  background: #fff5f5;
+}
+
 .badge {
   display: inline-block;
   padding: 2px 8px;
@@ -245,6 +307,11 @@ th {
 .badge-warn {
   background: var(--warn-bg);
   color: var(--warn-text);
+}
+
+.badge-error {
+  background: var(--error-bg);
+  color: var(--error-text);
 }
 
 .badge-muted {

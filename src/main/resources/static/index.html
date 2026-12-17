@@ -10,7 +10,7 @@
   <header class="site-header">
     <div class="container">
       <h1>Competitive Programming Tracker</h1>
-      <p class="subtitle">Upload an Excel workbook, select platforms, and preview students matched by Register Number.</p>
+      <p class="subtitle">Upload an Excel workbook, select platforms, and fetch verified contest stats directly.</p>
     </div>
   </header>
 
@@ -55,6 +55,67 @@
 
         <button type="submit" id="uploadBtn" class="btn btn-primary">Upload &amp; Show Students</button>
       </form>
+    </section>
+
+    <section id="contestSection" class="card hidden">
+      <div class="card-header">
+        <div>
+          <h2>Step 2: Codeforces Contest Attendance &amp; Solved Count (IST)</h2>
+          <p class="hint">
+            Pick an IST date to list Codeforces contests from that day. Live official participation counts as <code>Yes</code>;
+            missing, invalid, or unreachable handles always report <code>Error</code>.
+          </p>
+        </div>
+      </div>
+
+      <div id="contestErrorBox" class="alert alert-error hidden" role="alert"></div>
+
+      <div class="inline-controls">
+        <div class="control-item">
+          <label for="contestDate" class="label-title">Contest Date (IST):</label>
+          <input type="date" id="contestDate">
+        </div>
+        <button type="button" id="findContestsBtn" class="btn btn-secondary">Find Contests</button>
+      </div>
+
+      <div id="contestSelectWrap" class="form-group hidden">
+        <label for="contestSelect" class="label-title">Select Contest:</label>
+        <div class="inline-controls">
+          <select id="contestSelect" class="select-input"></select>
+          <button type="button" id="fetchContestBtn" class="btn btn-primary">Fetch Attendance &amp; Solved Count</button>
+        </div>
+      </div>
+
+      <div id="progressWrap" class="progress-box hidden">
+        <div class="progress-top">
+          <span id="progressLabel">Queued...</span>
+          <span id="progressPercent">0%</span>
+        </div>
+        <div class="progress-track">
+          <div id="progressBar" class="progress-fill" style="width: 0%"></div>
+        </div>
+        <p id="progressDetail" class="meta"></p>
+      </div>
+
+      <div id="contestResultsWrap" class="hidden">
+        <div id="contestSummaryPills" class="summary-pills"></div>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>#</th>
+                <th>Register Number</th>
+                <th>Student Name</th>
+                <th>Codeforces Handle</th>
+                <th>Attended</th>
+                <th>Problems Solved</th>
+                <th>Notes</th>
+              </tr>
+            </thead>
+            <tbody id="contestResultsBody"></tbody>
+          </table>
+        </div>
+      </div>
     </section>
 
     <section id="previewSection" class="card hidden">

@@ -1,0 +1,25 @@
+# Maven build output
+target/
+
+# Temporary uploaded student Excel jobs (never commit student data)
+temp-jobs/
+
+# Excel and CSV spreadsheets (prevent committing real college/student files)
+*.xlsx
+*.xls
+*.xlsm
+*.csv
+
+# Environment files and secrets
+.env
+.env.*
+*.key
+*.pem
+
+# IDE & OS files
+.idea/
+*.iml
+.vscode/
+.DS_Store
+Thumbs.db
+*.log

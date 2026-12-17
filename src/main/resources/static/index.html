@@ -1,0 +1,89 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Competitive Programming Tracker</title>
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body>
+  <header class="site-header">
+    <div class="container">
+      <h1>Competitive Programming Tracker</h1>
+      <p class="subtitle">Upload an Excel workbook, select platforms, and preview students matched by Register Number.</p>
+    </div>
+  </header>
+
+  <main class="container">
+    <section class="card">
+      <div class="card-header">
+        <h2>Step 1: Upload Student Excel &amp; Select Platforms</h2>
+        <a class="btn btn-secondary btn-sm" href="/api/sample-template">Download Sample .xlsx</a>
+      </div>
+
+      <p class="hint">
+        Sheets: <code>Codeforces</code>, <code>LeetCode</code>, <code>CodeChef</code> (for selected platforms).
+        Columns: <code>Register Number</code> (or <code>REG NUMBER</code>), <code>Name</code>, <code>Username</code> (or <code>Codeforces ID</code> / <code>LeetCode ID</code> / <code>CodeChef ID</code>).
+        Limits: <code>.xlsx</code> only, max 2 MB, max 200 students/sheet, max 5 uploads/minute.
+      </p>
+
+      <div id="errorBox" class="alert alert-error hidden" role="alert"></div>
+
+      <form id="uploadForm">
+        <div class="form-group">
+          <span class="label-title">Select Platform(s):</span>
+          <div class="checkbox-row">
+            <label class="checkbox-pill">
+              <input type="checkbox" name="platforms" value="Codeforces" checked>
+              <span>Codeforces</span>
+            </label>
+            <label class="checkbox-pill">
+              <input type="checkbox" name="platforms" value="LeetCode" checked>
+              <span>LeetCode</span>
+            </label>
+            <label class="checkbox-pill">
+              <input type="checkbox" name="platforms" value="CodeChef" checked>
+              <span>CodeChef</span>
+            </label>
+          </div>
+        </div>
+
+        <div class="form-group">
+          <label for="excelFile" class="label-title">Choose Excel File (.xlsx):</label>
+          <input type="file" id="excelFile" name="file" accept=".xlsx" required>
+        </div>
+
+        <button type="submit" id="uploadBtn" class="btn btn-primary">Upload &amp; Show Students</button>
+      </form>
+    </section>
+
+    <section id="previewSection" class="card hidden">
+      <div class="card-header">
+        <div>
+          <h2>Uploaded Students Preview</h2>
+          <p id="previewMeta" class="meta"></p>
+        </div>
+        <button type="button" id="clearBtn" class="btn btn-secondary btn-sm">Clear &amp; Delete Temp File</button>
+      </div>
+
+      <div id="summaryPills" class="summary-pills"></div>
+      <div id="warningBox" class="alert alert-warning hidden" role="status"></div>
+
+      <div class="table-wrap">
+        <table>
+          <thead id="tableHead"></thead>
+          <tbody id="tableBody"></tbody>
+        </table>
+      </div>
+    </section>
+  </main>
+
+  <footer class="site-footer">
+    <div class="container">
+      <p>No login, no accounts, and no student database. Each upload stays isolated and is deleted after processing.</p>
+    </div>
+  </footer>
+
+  <script src="/app.js"></script>
+</body>
+</html>

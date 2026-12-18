@@ -4,13 +4,13 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>Competitive Programming Tracker</title>
-  <link rel="stylesheet" href="/style.css">
+  <link rel="stylesheet" href="/style.css?v=8">
 </head>
 <body>
   <header class="site-header">
     <div class="container">
       <h1>Competitive Programming Tracker</h1>
-      <p class="subtitle">Upload an Excel workbook, select platforms, and fetch verified contest stats directly.</p>
+      <p class="subtitle">Upload an Excel workbook, select platforms, and fetch verified contest and solved stats directly.</p>
     </div>
   </header>
 
@@ -60,29 +60,61 @@
     <section id="contestSection" class="card hidden">
       <div class="card-header">
         <div>
-          <h2>Step 2: Codeforces Contest Attendance &amp; Solved Count (IST)</h2>
+          <h2>Codeforces Check Mode (IST)</h2>
           <p class="hint">
-            Pick an IST date to list Codeforces contests from that day. Live official participation counts as <code>Yes</code>;
-            missing, invalid, or unreachable handles always report <code>Error</code>.
+            All dates use Indian Standard Time (IST). Each solved problem is counted once per period.
+            Missing, invalid, or unreachable handles always report <code>Error</code>.
           </p>
         </div>
       </div>
 
-      <div id="contestErrorBox" class="alert alert-error hidden" role="alert"></div>
-
-      <div class="inline-controls">
-        <div class="control-item">
-          <label for="contestDate" class="label-title">Contest Date (IST):</label>
-          <input type="date" id="contestDate">
-        </div>
-        <button type="button" id="findContestsBtn" class="btn btn-secondary">Find Contests</button>
+      <div class="mode-tabs" role="tablist" aria-label="Codeforces check modes">
+        <button type="button" class="mode-tab active" data-mode="CONTEST">Contest</button>
+        <button type="button" class="mode-tab" data-mode="DATE">Particular Date</button>
+        <button type="button" class="mode-tab" data-mode="RANGE">Date Range</button>
       </div>
 
-      <div id="contestSelectWrap" class="form-group hidden">
-        <label for="contestSelect" class="label-title">Select Contest:</label>
+      <div id="contestErrorBox" class="alert alert-error hidden" role="alert"></div>
+
+      <div id="modeContestPanel">
         <div class="inline-controls">
-          <select id="contestSelect" class="select-input"></select>
-          <button type="button" id="fetchContestBtn" class="btn btn-primary">Fetch Attendance &amp; Solved Count</button>
+          <div class="control-item">
+            <label for="contestDate" class="label-title">Contest Date (IST):</label>
+            <input type="date" id="contestDate">
+          </div>
+          <button type="button" id="findContestsBtn" class="btn btn-secondary">Find Contests</button>
+        </div>
+
+        <div id="contestSelectWrap" class="form-group hidden">
+          <label for="contestSelect" class="label-title">Select Contest:</label>
+          <div class="inline-controls">
+            <select id="contestSelect" class="select-input"></select>
+            <button type="button" id="fetchContestBtn" class="btn btn-primary">Fetch Attendance &amp; Solved Count</button>
+          </div>
+        </div>
+      </div>
+
+      <div id="modeDatePanel" class="hidden">
+        <div class="inline-controls">
+          <div class="control-item">
+            <label for="singleDate" class="label-title">Date (IST):</label>
+            <input type="date" id="singleDate">
+          </div>
+          <button type="button" id="fetchSingleDateBtn" class="btn btn-primary">Fetch Solved Count</button>
+        </div>
+      </div>
+
+      <div id="modeRangePanel" class="hidden">
+        <div class="inline-controls">
+          <div class="control-item">
+            <label for="rangeStartDate" class="label-title">From Date (IST):</label>
+            <input type="date" id="rangeStartDate">
+          </div>
+          <div class="control-item">
+            <label for="rangeEndDate" class="label-title">To Date (IST):</label>
+            <input type="date" id="rangeEndDate">
+          </div>
+          <button type="button" id="fetchRangeBtn" class="btn btn-primary">Fetch Solved Count</button>
         </div>
       </div>
 
@@ -98,21 +130,69 @@
       </div>
 
       <div id="contestResultsWrap" class="hidden">
-        <div id="contestSummaryPills" class="summary-pills"></div>
+        <div class="results-toolbar">
+          <div id="contestSummaryPills" class="summary-pills"></div>
+          <button type="button" id="downloadUpdatedBtn" class="btn btn-success">Download Updated .xlsx</button>
+        </div>
+        <div id="downloadSuccessBox" class="alert alert-success hidden" role="status"></div>
         <div class="table-wrap">
           <table>
-            <thead>
-              <tr>
-                <th>#</th>
-                <th>Register Number</th>
-                <th>Student Name</th>
-                <th>Codeforces Handle</th>
-                <th>Attended</th>
-                <th>Problems Solved</th>
-                <th>Notes</th>
-              </tr>
-            </thead>
+            <thead id="contestResultsHead"></thead>
             <tbody id="contestResultsBody"></tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <section id="leetcodeSection" class="card hidden">
+      <div class="card-header">
+        <div>
+          <h2>LeetCode Contest Attendance &amp; Solved Count (IST)</h2>
+          <p class="hint">
+            Pick an IST date to list LeetCode Weekly / Biweekly contests. Missing, invalid, or unreachable usernames always report <code>Error</code>.
+          </p>
+        </div>
+      </div>
+
+      <div id="lcErrorBox" class="alert alert-error hidden" role="alert"></div>
+
+      <div class="inline-controls">
+        <div class="control-item">
+          <label for="lcContestDate" class="label-title">Contest Date (IST):</label>
+          <input type="date" id="lcContestDate">
+        </div>
+        <button type="button" id="lcFindContestsBtn" class="btn btn-secondary">Find Contests</button>
+      </div>
+
+      <div id="lcContestSelectWrap" class="form-group hidden">
+        <label for="lcContestSelect" class="label-title">Select Contest:</label>
+        <div class="inline-controls">
+          <select id="lcContestSelect" class="select-input"></select>
+          <button type="button" id="lcFetchContestBtn" class="btn btn-primary">Fetch Attendance &amp; Solved Count</button>
+        </div>
+      </div>
+
+      <div id="lcProgressWrap" class="progress-box hidden">
+        <div class="progress-top">
+          <span id="lcProgressLabel">Queued...</span>
+          <span id="lcProgressPercent">0%</span>
+        </div>
+        <div class="progress-track">
+          <div id="lcProgressBar" class="progress-fill" style="width: 0%"></div>
+        </div>
+        <p id="lcProgressDetail" class="meta"></p>
+      </div>
+
+      <div id="lcResultsWrap" class="hidden">
+        <div class="results-toolbar">
+          <div id="lcSummaryPills" class="summary-pills"></div>
+          <button type="button" id="lcDownloadUpdatedBtn" class="btn btn-success">Download Updated .xlsx</button>
+        </div>
+        <div id="lcDownloadSuccessBox" class="alert alert-success hidden" role="status"></div>
+        <div class="table-wrap">
+          <table>
+            <thead id="lcResultsHead"></thead>
+            <tbody id="lcResultsBody"></tbody>
           </table>
         </div>
       </div>
@@ -145,6 +225,6 @@
     </div>
   </footer>
 
-  <script src="/app.js"></script>
+  <script src="/app.js?v=8"></script>
 </body>
 </html>

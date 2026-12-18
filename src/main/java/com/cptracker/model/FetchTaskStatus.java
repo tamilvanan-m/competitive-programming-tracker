@@ -8,6 +8,8 @@ import java.util.List;
 public record FetchTaskStatus(
         String taskId,
         String jobId,
+        String platform,
+        String featureType,
         String status,
         int completed,
         int total,
@@ -15,6 +17,7 @@ public record FetchTaskStatus(
         long contestId,
         String contestName,
         String contestDate,
+        String endDate,
         List<ContestStudentResult> results,
         String errorMessage
 ) {

@@ -3,14 +3,19 @@ package com.cptracker.controller;
 import com.cptracker.config.TrackerProperties;
 import com.cptracker.model.CodeforcesContest;
 import com.cptracker.model.ContestFetchRequest;
+import com.cptracker.model.DateRangeFetchRequest;
 import com.cptracker.model.FetchTaskStatus;
+import com.cptracker.model.LeetCodeContest;
+import com.cptracker.model.LeetCodeContestFetchRequest;
 import com.cptracker.model.ParseResult;
 import com.cptracker.service.ExcelParserService;
 import com.cptracker.service.ExcelValidationException;
+import com.cptracker.service.ExcelWriterService;
 import com.cptracker.service.JobStorageService;
 import com.cptracker.service.PlatformQueueService;
 import com.cptracker.service.UploadRateLimiter;
 import com.cptracker.service.client.CodeforcesClient;
+import com.cptracker.service.client.LeetCodeClient;
 import jakarta.servlet.http.HttpServletRequest;
 import org.apache.poi.ss.usermodel.Row;
 import org.apache.poi.ss.usermodel.Sheet;
@@ -46,24 +51,30 @@ import java.util.Map;
 public class TrackerController {
 
     private final ExcelParserService excelParserService;
+    private final ExcelWriterService excelWriterService;
     private final JobStorageService jobStorageService;
     private final UploadRateLimiter uploadRateLimiter;
     private final CodeforcesClient codeforcesClient;
+    private final LeetCodeClient leetCodeClient;
     private final PlatformQueueService platformQueueService;
     private final TrackerProperties properties;
 
     public TrackerController(
             ExcelParserService excelParserService,
+            ExcelWriterService excelWriterService,
             JobStorageService jobStorageService,
             UploadRateLimiter uploadRateLimiter,
             CodeforcesClient codeforcesClient,
+            LeetCodeClient leetCodeClient,
             PlatformQueueService platformQueueService,
             TrackerProperties properties
     ) {
         this.excelParserService = excelParserService;
+        this.excelWriterService = excelWriterService;
         this.jobStorageService = jobStorageService;
         this.uploadRateLimiter = uploadRateLimiter;
         this.codeforcesClient = codeforcesClient;
+        this.leetCodeClient = leetCodeClient;
         this.platformQueueService = platformQueueService;
         this.properties = properties;
     }
@@ -178,6 +189,119 @@ public class TrackerController {
     }
 
     /**
+     * Queues a background Codeforces Particular Date or Date Range solved-count fetch in IST.
+     */
+    @PostMapping("/jobs/{jobId}/codeforces/date-range")
+    public ResponseEntity<?> startCodeforcesDateRangeFetch(
+            @PathVariable String jobId,
+            @RequestBody DateRangeFetchRequest body
+    ) {
+        if (body == null || body.startDate() == null || body.startDate().isBlank()) {
+            return ResponseEntity.badRequest().body(Map.of("error", "Please choose a valid start date (YYYY-MM-DD)."));
+        }
+
+        LocalDate startDate;
+        LocalDate endDate;
+        try {
+            startDate = LocalDate.parse(body.startDate().trim());
+            endDate = (body.endDate() == null || body.endDate().isBlank())
+                    ? startDate
+                    : LocalDate.parse(body.endDate().trim());
+        } catch (DateTimeParseException ex) {
+            return ResponseEntity.badRequest().body(Map.of("error", "Please choose valid dates (YYYY-MM-DD)."));
+        }
+
+        if (endDate.isBefore(startDate)) {
+            return ResponseEntity.badRequest().body(Map.of("error", "End date cannot be earlier than start date."));
+        }
+
+        Path inputFile = jobStorageService.getInputFile(jobId);
+        if (inputFile == null) {
+            return ResponseEntity.status(HttpStatus.NOT_FOUND).body(
+                    Map.of("error", "Upload session expired or not found. Please upload your .xlsx file again.")
+            );
+        }
+
+        jobStorageService.touchJob(jobId);
+        ParseResult cfParsed = excelParserService.parse(
+                jobId,
+                inputFile.getFileName().toString(),
+                inputFile,
+                List.of("Codeforces")
+        );
+
+        FetchTaskStatus status = platformQueueService.enqueueCodeforcesDateRange(
+                jobId,
+                startDate,
+                endDate,
+                cfParsed.students()
+        );
+        return ResponseEntity.status(HttpStatus.ACCEPTED).body(status);
+    }
+
+    /**
+     * Returns LeetCode contests starting on the requested IST date (YYYY-MM-DD).
+     */
+    @GetMapping("/leetcode/contests")
+    public ResponseEntity<?> getLeetCodeContests(@RequestParam("date") String dateStr) {
+        LocalDate istDate;
+        try {
+            istDate = LocalDate.parse(dateStr.trim());
+        } catch (DateTimeParseException ex) {
+            return ResponseEntity.badRequest().body(Map.of("error", "Please choose a valid contest date (YYYY-MM-DD)."));
+        }
+
+        try {
+            List<LeetCodeContest> contests = leetCodeClient.getContestsOnIstDate(istDate);
+            return ResponseEntity.ok(Map.of("date", istDate.toString(), "contests", contests));
+        } catch (IllegalStateException ex) {
+            return ResponseEntity.status(HttpStatus.BAD_GATEWAY).body(Map.of("error", ex.getMessage()));
+        }
+    }
+
+    /**
+     * Queues a background LeetCode contest fetch for an uploaded job and returns the task ID immediately.
+     */
+    @PostMapping("/jobs/{jobId}/leetcode/contest")
+    public ResponseEntity<?> startLeetCodeContestFetch(
+            @PathVariable String jobId,
+            @RequestBody LeetCodeContestFetchRequest body
+    ) {
+        if (body == null || body.contestTitle() == null || body.contestTitle().isBlank()) {
+            return ResponseEntity.badRequest().body(Map.of("error", "Please select a valid LeetCode contest."));
+        }
+
+        Path inputFile = jobStorageService.getInputFile(jobId);
+        if (inputFile == null) {
+            return ResponseEntity.status(HttpStatus.NOT_FOUND).body(
+                    Map.of("error", "Upload session expired or not found. Please upload your .xlsx file again.")
+            );
+        }
+
+        String contestDate = body.contestDate() != null ? body.contestDate().trim() : "";
+        String contestTitle = body.contestTitle().trim();
+
+        jobStorageService.touchJob(jobId);
+        ParseResult lcParsed = excelParserService.parse(
+                jobId,
+                inputFile.getFileName().toString(),
+                inputFile,
+                List.of("LeetCode")
+        );
+
+        String titleSlug = body.titleSlug() != null ? body.titleSlug().trim() : "";
+        FetchTaskStatus status = platformQueueService.enqueueLeetCodeContest(
+                jobId,
+                contestDate,
+                titleSlug,
+                contestTitle,
+                body.startTimeSeconds(),
+                lcParsed.students()
+        );
+        return ResponseEntity.status(HttpStatus.ACCEPTED).body(status);
+    }
+
+    /**
      * Polls live task progress; exempt from the upload rate limiter.
      */
     @GetMapping("/progress/{taskId}")
@@ -188,6 +312,61 @@ public class TrackerController {
                     .body(Map.of("error", "Task not found or expired."));
         }
         return ResponseEntity.ok(status);
+    }
+
+    /**
+     * Writes completed results to the first empty column(s), streams the updated .xlsx, and deletes temp files.
+     */
+    @GetMapping("/jobs/{jobId}/download/{taskId}")
+    public ResponseEntity<?> downloadUpdatedExcel(
+            @PathVariable String jobId,
+            @PathVariable String taskId,
+            @RequestParam(value = "filename", required = false) String filename
+    ) throws IOException {
+        Path inputFile = jobStorageService.getInputFile(jobId);
+        if (inputFile == null) {
+            return ResponseEntity.status(HttpStatus.NOT_FOUND)
+                    .body(Map.of("error", "Upload session expired or already deleted. Please upload your .xlsx file again."));
+        }
+
+        FetchTaskStatus task = platformQueueService.getProgress(taskId);
+        if (task == null || !jobId.equals(task.jobId())) {
+            return ResponseEntity.status(HttpStatus.NOT_FOUND)
+                    .body(Map.of("error", "Result task not found or expired."));
+        }
+        if (!"COMPLETED".equals(task.status())) {
+            return ResponseEntity.status(HttpStatus.CONFLICT)
+                    .body(Map.of("error", "Results are not ready yet. Please wait until fetching completes."));
+        }
+
+        String targetPlatform = task.platform() != null && !task.platform().isBlank()
+                ? task.platform()
+                : "Codeforces";
+        byte[] updatedBytes = excelWriterService.writeResults(inputFile, targetPlatform, task);
+
+        platformQueueService.removeTasksForJob(jobId);
+        jobStorageService.deleteJob(jobId);
+
+        String downloadName = buildUpdatedFilename(filename);
+        return ResponseEntity.ok()
+                .header(HttpHeaders.CONTENT_DISPOSITION, "attachment; filename=\"" + downloadName + "\"")
+                .contentType(MediaType.parseMediaType(
+                        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+                ))
+                .body(updatedBytes);
+    }
+
+    private String buildUpdatedFilename(String rawFilename) {
+        if (rawFilename == null || rawFilename.isBlank()) {
+            return "cp_tracker_updated.xlsx";
+        }
+        String base = Path.of(rawFilename).getFileName().toString()
+                .replaceAll("(?i)\\.xlsx$", "")
+                .replaceAll("[^A-Za-z0-9._-]", "_");
+        if (base.isBlank()) {
+            return "cp_tracker_updated.xlsx";
+        }
+        return base + "_updated.xlsx";
     }
 
     /**

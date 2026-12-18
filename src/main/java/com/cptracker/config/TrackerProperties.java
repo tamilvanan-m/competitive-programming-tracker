@@ -18,6 +18,9 @@ public class TrackerProperties {
     private String codeforcesApiBaseUrl = "https://codeforces.com/api";
     private long codeforcesRequestDelayMs = 2100;
     private int codeforcesContestCacheMinutes = 10;
+    private String leetcodeApiUrl = "https://leetcode.com/graphql";
+    private long leetcodeRequestDelayMs = 1000;
+    private int leetcodeContestCacheMinutes = 10;
 
     public String getTempDir() {
         return tempDir;
@@ -97,5 +100,29 @@ public class TrackerProperties {
 
     public void setCodeforcesContestCacheMinutes(int codeforcesContestCacheMinutes) {
         this.codeforcesContestCacheMinutes = codeforcesContestCacheMinutes;
+    }
+
+    public String getLeetcodeApiUrl() {
+        return leetcodeApiUrl;
+    }
+
+    public void setLeetcodeApiUrl(String leetcodeApiUrl) {
+        this.leetcodeApiUrl = leetcodeApiUrl;
+    }
+
+    public long getLeetcodeRequestDelayMs() {
+        return leetcodeRequestDelayMs;
+    }
+
+    public void setLeetcodeRequestDelayMs(long leetcodeRequestDelayMs) {
+        this.leetcodeRequestDelayMs = leetcodeRequestDelayMs;
+    }
+
+    public int getLeetcodeContestCacheMinutes() {
+        return leetcodeContestCacheMinutes;
+    }
+
+    public void setLeetcodeContestCacheMinutes(int leetcodeContestCacheMinutes) {
+        this.leetcodeContestCacheMinutes = leetcodeContestCacheMinutes;
     }
 }

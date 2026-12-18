@@ -38,6 +38,8 @@ public class CodeforcesClient {
             DateTimeFormatter.ofPattern("yyyy-MM-dd hh:mm a 'IST'", Locale.ENGLISH);
     private static final Pattern VALID_HANDLE = Pattern.compile("^[A-Za-z0-9_.-]+$");
     private static final Set<String> LIVE_PARTICIPANT_TYPES = Set.of("CONTESTANT", "OUT_OF_COMPETITION");
+    private static final int USER_STATUS_PAGE_SIZE = 1000;
+    private static final int MAX_USER_STATUS_PAGES = 10;
     private static final int MAX_RETRIES = 2;
 
     private final TrackerProperties properties;
@@ -153,7 +155,7 @@ public class CodeforcesClient {
                     studentName,
                     handle,
                     "No",
-                    "0",
+                    "NA",
                     "Did not participate live"
             );
         } catch (InterruptedException ex) {
@@ -162,6 +164,99 @@ public class CodeforcesClient {
         } catch (Exception ex) {
             return ContestStudentResult.error(registerNumber, studentName, handle, "Failed to fetch from Codeforces");
         }
+    }
+
+    /**
+     * Counts unique problems solved (any verdict=OK submission) within [startDate, endDate] in IST.
+     */
+    public ContestStudentResult fetchSolvedInIstRange(
+            LocalDate startDate,
+            LocalDate endDate,
+            String registerNumber,
+            String studentName,
+            String rawHandle
+    ) {
+        String handle = rawHandle == null ? "" : rawHandle.trim();
+        if (handle.isEmpty()) {
+            return ContestStudentResult.error(registerNumber, studentName, "", "Missing Codeforces handle");
+        }
+        if (!VALID_HANDLE.matcher(handle).matches()) {
+            return ContestStudentResult.error(registerNumber, studentName, handle, "Invalid Codeforces handle format");
+        }
+
+        long startEpochInclusive = startDate.atStartOfDay(IST).toEpochSecond();
+        long endEpochExclusive = endDate.plusDays(1).atStartOfDay(IST).toEpochSecond();
+        String encodedHandle = URLEncoder.encode(handle, StandardCharsets.UTF_8);
+
+        Set<String> solvedProblems = new HashSet<>();
+
+        try {
+            for (int page = 0; page < MAX_USER_STATUS_PAGES; page++) {
+                int from = page * USER_STATUS_PAGE_SIZE + 1;
+                String url = baseUrl() + "/user.status?handle=" + encodedHandle
+                        + "&from=" + from + "&count=" + USER_STATUS_PAGE_SIZE;
+
+                JsonNode root = getJsonWithRetry(url);
+                String status = root.path("status").asText("");
+                if (!"OK".equalsIgnoreCase(status)) {
+                    String comment = root.path("comment").asText("Unknown Codeforces API error");
+                    if (comment.toLowerCase(Locale.ROOT).contains("not found")) {
+                        return ContestStudentResult.error(registerNumber, studentName, handle, "Handle not found on Codeforces");
+                    }
+                    return ContestStudentResult.error(registerNumber, studentName, handle, comment);
+                }
+
+                JsonNode submissions = root.path("result");
+                if (!submissions.isArray()) {
+                    return ContestStudentResult.error(registerNumber, studentName, handle, "Incomplete response from Codeforces");
+                }
+
+                boolean reachedBeforeWindow = false;
+                for (JsonNode sub : submissions) {
+                    long createdAt = sub.path("creationTimeSeconds").asLong(-1);
+                    if (createdAt < 0) {
+                        continue;
+                    }
+                    if (createdAt >= endEpochExclusive) {
+                        continue;
+                    }
+                    if (createdAt < startEpochInclusive) {
+                        reachedBeforeWindow = true;
+                        break;
+                    }
+                    if ("OK".equalsIgnoreCase(sub.path("verdict").asText(""))) {
+                        solvedProblems.add(buildProblemKey(sub.path("problem")));
+                    }
+                }
+
+                if (submissions.size() < USER_STATUS_PAGE_SIZE || reachedBeforeWindow) {
+                    break;
+                }
+            }
+
+            String periodLabel = startDate.equals(endDate)
+                    ? startDate.toString()
+                    : startDate + " to " + endDate;
+            return new ContestStudentResult(
+                    registerNumber,
+                    studentName,
+                    handle,
+                    "",
+                    String.valueOf(solvedProblems.size()),
+                    "Unique problems solved (" + periodLabel + " IST)"
+            );
+        } catch (InterruptedException ex) {
+            Thread.currentThread().interrupt();
+            return ContestStudentResult.error(registerNumber, studentName, handle, "Fetch interrupted");
+        } catch (Exception ex) {
+            return ContestStudentResult.error(registerNumber, studentName, handle, "Failed to fetch from Codeforces");
+        }
+    }
+
+    private String buildProblemKey(JsonNode problem) {
+        return problem.path("contestId").asText("")
+                + ":" + problem.path("index").asText("")
+                + ":" + problem.path("name").asText("");
     }
 
     private List<CodeforcesContest> loadContestList() {

@@ -221,9 +221,9 @@ class TrackerPhase2Tests {
         assertEquals("Yes", results.get(0).path("attended").asText());
         assertEquals("2", results.get(0).path("problemsSolved").asText());
 
-        // Student 2: Only VIRTUAL submission -> No / 0
+        // Student 2: Only VIRTUAL submission -> No / NA
         assertEquals("No", results.get(1).path("attended").asText());
-        assertEquals("0", results.get(1).path("problemsSolved").asText());
+        assertEquals("NA", results.get(1).path("problemsSolved").asText());
 
         // Student 3, 4, 5: Blank, missing on CF, invalid handle -> Error / Error
         for (int i = 2; i <= 4; i++) {

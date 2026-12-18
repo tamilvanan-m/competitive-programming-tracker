@@ -5,11 +5,13 @@ import com.cptracker.model.ContestStudentResult;
 import com.cptracker.model.FetchTaskStatus;
 import com.cptracker.model.UnifiedStudent;
 import com.cptracker.service.client.CodeforcesClient;
+import com.cptracker.service.client.LeetCodeClient;
 import jakarta.annotation.PreDestroy;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Service;
 
 import java.time.Instant;
+import java.time.LocalDate;
 import java.time.temporal.ChronoUnit;
 import java.util.ArrayList;
 import java.util.List;
@@ -18,25 +20,30 @@ import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.function.Function;
 
 /**
- * Queues platform fetch jobs in a single-worker background executor so long runs respect API limits and never time out.
+ * Queues platform fetch jobs in per-platform single-worker executors so long runs respect rate limits and never time out.
  */
 @Service
 public class PlatformQueueService {
 
     private final CodeforcesClient codeforcesClient;
+    private final LeetCodeClient leetCodeClient;
     private final JobStorageService jobStorageService;
     private final TrackerProperties properties;
-    private final ExecutorService executor = Executors.newSingleThreadExecutor();
+    private final ExecutorService codeforcesExecutor = Executors.newSingleThreadExecutor();
+    private final ExecutorService leetcodeExecutor = Executors.newSingleThreadExecutor();
     private final Map<String, TaskState> tasks = new ConcurrentHashMap<>();
 
     public PlatformQueueService(
             CodeforcesClient codeforcesClient,
+            LeetCodeClient leetCodeClient,
             JobStorageService jobStorageService,
             TrackerProperties properties
     ) {
         this.codeforcesClient = codeforcesClient;
+        this.leetCodeClient = leetCodeClient;
         this.jobStorageService = jobStorageService;
         this.properties = properties;
     }
@@ -52,10 +59,73 @@ public class PlatformQueueService {
             List<UnifiedStudent> students
     ) {
         String taskId = UUID.randomUUID().toString().replace("-", "");
-        TaskState state = new TaskState(taskId, jobId, contestId, contestName, contestDate, students.size());
+        TaskState state = new TaskState(
+                taskId, jobId, "Codeforces", "CONTEST", contestId, contestName, contestDate, "", students.size()
+        );
         tasks.put(taskId, state);
 
-        executor.submit(() -> runCodeforcesContestTask(state, students));
+        codeforcesExecutor.submit(() -> runStudentTask(state, students, student -> {
+            String handle = student.getUsernames().getOrDefault("Codeforces", "");
+            return codeforcesClient.fetchContestResult(
+                    contestId,
+                    student.getRegisterNumber(),
+                    student.getDisplayName(),
+                    handle
+            );
+        }));
+        return state.snapshot();
+    }
+
+    /**
+     * Enqueues a background Codeforces Particular Date or Date Range fetch in IST.
+     */
+    public FetchTaskStatus enqueueCodeforcesDateRange(
+            String jobId,
+            LocalDate startDate,
+            LocalDate endDate,
+            List<UnifiedStudent> students
+    ) {
+        String taskId = UUID.randomUUID().toString().replace("-", "");
+        String featureType = startDate.equals(endDate) ? "DATE" : "RANGE";
+        String label = startDate.equals(endDate)
+                ? startDate + " Solved"
+                : startDate + " to " + endDate + " Solved";
+        TaskState state = new TaskState(
+                taskId, jobId, "Codeforces", featureType, 0L, label, startDate.toString(), endDate.toString(), students.size()
+        );
+        tasks.put(taskId, state);
+
+        codeforcesExecutor.submit(() -> runStudentTask(state, students, student -> {
+            String handle = student.getUsernames().getOrDefault("Codeforces", "");
+            return codeforcesClient.fetchSolvedInIstRange(
+                    startDate,
+                    endDate,
+                    student.getRegisterNumber(),
+                    student.getDisplayName(),
+                    handle
+            );
+        }));
+        return state.snapshot();
+    }
+
+    /**
+     * Enqueues a background LeetCode contest fetch with recent-submission fallback.
+     */
+    public FetchTaskStatus enqueueLeetCodeContest(
+            String jobId,
+            String contestDate,
+            String titleSlug,
+            String contestTitle,
+            long contestStartTimeSeconds,
+            List<UnifiedStudent> students
+    ) {
+        String taskId = UUID.randomUUID().toString().replace("-", "");
+        TaskState state = new TaskState(
+                taskId, jobId, "LeetCode", "CONTEST", 0L, contestTitle, contestDate, "", students.size()
+        );
+        tasks.put(taskId, state);
+
+        leetcodeExecutor.submit(() -> runLeetCodeContestTask(state, titleSlug, contestTitle, contestStartTimeSeconds, students));
         return state.snapshot();
     }
 
@@ -88,10 +158,86 @@ public class PlatformQueueService {
 
     @PreDestroy
     public void shutdown() {
-        executor.shutdownNow();
+        codeforcesExecutor.shutdownNow();
+        leetcodeExecutor.shutdownNow();
     }
 
-    private void runCodeforcesContestTask(TaskState state, List<UnifiedStudent> students) {
+    private void runLeetCodeContestTask(
+            TaskState state,
+            String titleSlug,
+            String contestTitle,
+            long contestStartTimeSeconds,
+            List<UnifiedStudent> students
+    ) {
+        state.markRunning();
+        try {
+            LeetCodeClient.ContestDetail detail = leetCodeClient.fetchContestDetail(titleSlug);
+            long effectiveStart = detail != null ? detail.startTimeSeconds() : contestStartTimeSeconds;
+
+            List<LeetCodeClient.ContestCheckOutcome> outcomes = new ArrayList<>();
+            boolean anyHistoryPublished = false;
+
+            for (UnifiedStudent student : students) {
+                if (Thread.currentThread().isInterrupted()) {
+                    state.markFailed("Task was interrupted.");
+                    return;
+                }
+                if (jobStorageService.getJobDir(state.jobId) == null) {
+                    state.markFailed("Upload session was cleared or expired.");
+                    return;
+                }
+
+                jobStorageService.touchJob(state.jobId);
+                String username = student.getUsernames().getOrDefault("LeetCode", "");
+                state.setCurrentStudent(student.getDisplayName() + (username.isEmpty() ? "" : " (" + username + ")"));
+
+                LeetCodeClient.ContestCheckOutcome outcome = leetCodeClient.fetchContestCheck(
+                        detail,
+                        contestTitle,
+                        effectiveStart,
+                        student.getRegisterNumber(),
+                        student.getDisplayName(),
+                        username
+                );
+                if (outcome.historyPublishedForContest()) {
+                    anyHistoryPublished = true;
+                }
+                outcomes.add(outcome);
+                state.addResult(outcome.result());
+            }
+
+            if (anyHistoryPublished) {
+                List<ContestStudentResult> finalized = new ArrayList<>(outcomes.size());
+                for (LeetCodeClient.ContestCheckOutcome outcome : outcomes) {
+                    ContestStudentResult r = outcome.result();
+                    if (outcome.usedFallback() && !"Error".equalsIgnoreCase(r.attended())) {
+                        // History is published for the contest, and this user had no entry -> definitively did not attend.
+                        finalized.add(new ContestStudentResult(
+                                r.registerNumber(),
+                                r.studentName(),
+                                r.handle(),
+                                "No",
+                                "NA",
+                                "Verified: did not attend contest"
+                        ));
+                    } else {
+                        finalized.add(r);
+                    }
+                }
+                state.replaceResults(finalized);
+            }
+
+            state.markCompleted();
+        } catch (Exception ex) {
+            state.markFailed("Unexpected error while fetching LeetCode results.");
+        }
+    }
+
+    private void runStudentTask(
+            TaskState state,
+            List<UnifiedStudent> students,
+            Function<UnifiedStudent, ContestStudentResult> fetcher
+    ) {
         state.markRunning();
         try {
             for (UnifiedStudent student : students) {
@@ -105,29 +251,26 @@ public class PlatformQueueService {
                 }
 
                 jobStorageService.touchJob(state.jobId);
-                String handle = student.getUsernames().getOrDefault("Codeforces", "");
+                String handle = student.getUsernames().getOrDefault(state.platform, "");
                 state.setCurrentStudent(student.getDisplayName() + (handle.isEmpty() ? "" : " (" + handle + ")"));
 
-                ContestStudentResult result = codeforcesClient.fetchContestResult(
-                        state.contestId,
-                        student.getRegisterNumber(),
-                        student.getDisplayName(),
-                        handle
-                );
-                state.addResult(result);
+                state.addResult(fetcher.apply(student));
             }
             state.markCompleted();
         } catch (Exception ex) {
-            state.markFailed("Unexpected error while fetching Codeforces contest results.");
+            state.markFailed("Unexpected error while fetching " + state.platform + " results.");
         }
     }
 
     private static final class TaskState {
         private final String taskId;
         private final String jobId;
+        private final String platform;
+        private final String featureType;
         private final long contestId;
         private final String contestName;
         private final String contestDate;
+        private final String endDate;
         private final int total;
 
         private String status = "QUEUED";
@@ -140,16 +283,22 @@ public class PlatformQueueService {
         private TaskState(
                 String taskId,
                 String jobId,
+                String platform,
+                String featureType,
                 long contestId,
                 String contestName,
                 String contestDate,
+                String endDate,
                 int total
         ) {
             this.taskId = taskId;
             this.jobId = jobId;
+            this.platform = platform;
+            this.featureType = featureType;
             this.contestId = contestId;
             this.contestName = contestName;
             this.contestDate = contestDate;
+            this.endDate = endDate;
             this.total = total;
         }
 
@@ -165,6 +314,13 @@ public class PlatformQueueService {
 
         synchronized void addResult(ContestStudentResult result) {
             this.results.add(result);
+            this.completed = this.results.size();
+            this.updatedAt = Instant.now();
+        }
+
+        synchronized void replaceResults(List<ContestStudentResult> updated) {
+            this.results.clear();
+            this.results.addAll(updated);
             this.completed = this.results.size();
             this.updatedAt = Instant.now();
         }
@@ -189,6 +345,8 @@ public class PlatformQueueService {
             return new FetchTaskStatus(
                     taskId,
                     jobId,
+                    platform,
+                    featureType,
                     status,
                     completed,
                     total,
@@ -196,6 +354,7 @@ public class PlatformQueueService {
                     contestId,
                     contestName,
                     contestDate,
+                    endDate,
                     List.copyOf(results),
                     errorMessage
             );

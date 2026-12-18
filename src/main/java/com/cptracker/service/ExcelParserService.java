@@ -163,7 +163,7 @@ public class ExcelParserService {
         }
     }
 
-    private Map<String, Sheet> resolveSelectedSheets(XSSFWorkbook workbook, List<String> selectedPlatforms) {
+    public Map<String, Sheet> resolveSelectedSheets(XSSFWorkbook workbook, List<String> selectedPlatforms) {
         List<String> availableNames = new ArrayList<>();
         Map<String, Sheet> byLowerName = new HashMap<>();
 
@@ -275,7 +275,7 @@ public class ExcelParserService {
     /**
      * Scans the top rows of a sheet because Row 1 may hold contest titles while Row 2 holds column headers.
      */
-    private HeaderMatch findHeaderRow(Sheet sheet, String platform, DataFormatter formatter) {
+    public HeaderMatch findHeaderRow(Sheet sheet, String platform, DataFormatter formatter) {
         if (sheet.getPhysicalNumberOfRows() == 0) {
             throw new ExcelValidationException("Sheet \"" + sheet.getSheetName() + "\" is empty (missing header row).");
         }
@@ -372,7 +372,7 @@ public class ExcelParserService {
         return null;
     }
 
-    private boolean isSummaryFooterRow(String usernameCell) {
+    public boolean isSummaryFooterRow(String usernameCell) {
         String upper = usernameCell.trim().toUpperCase(Locale.ROOT);
         return SUMMARY_MARKERS.contains(upper) || upper.contains("PROBLEM SOLVED");
     }
@@ -420,7 +420,7 @@ public class ExcelParserService {
         }
     }
 
-    private String readCell(Row row, int colIdx, DataFormatter formatter) {
+    public String readCell(Row row, int colIdx, DataFormatter formatter) {
         Cell cell = row.getCell(colIdx);
         if (cell == null) {
             return "";
@@ -435,14 +435,14 @@ public class ExcelParserService {
         return raw.trim().replaceAll("\\s+", " ");
     }
 
-    private String normalizeKey(String raw) {
+    public String normalizeKey(String raw) {
         return raw.trim().toUpperCase(Locale.ROOT);
     }
 
     private record SheetRow(String registerNumber, String name, String username) {
     }
 
-    private record HeaderMatch(
+    public record HeaderMatch(
             int rowIndex,
             int regIdx,
             int nameIdx,

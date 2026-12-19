@@ -12,6 +12,8 @@ public record FetchTaskStatus(
         String featureType,
         String status,
         int completed,
+        int blockedCount,
+        int retryableCount,
         int total,
         String currentStudent,
         long contestId,

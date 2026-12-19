@@ -1,8 +1,10 @@
 package com.cptracker.service.client;
 
 import com.cptracker.config.TrackerProperties;
+import com.cptracker.model.CellStatus;
 import com.cptracker.model.CodeforcesContest;
 import com.cptracker.model.ContestStudentResult;
+import com.cptracker.model.StudentPlatformStats;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import org.springframework.stereotype.Service;
@@ -46,6 +48,7 @@ public class CodeforcesClient {
     private final ObjectMapper objectMapper;
     private final HttpClient httpClient;
 
+    private final Object requestSerialLock = new Object();
     private final Object rateLock = new Object();
     private long lastRequestEpochMs = 0L;
 
@@ -95,10 +98,16 @@ public class CodeforcesClient {
     ) {
         String handle = rawHandle == null ? "" : rawHandle.trim();
         if (handle.isEmpty()) {
-            return ContestStudentResult.error(registerNumber, studentName, "", "Missing Codeforces handle");
+            return ContestStudentResult.error(
+                    registerNumber, studentName, "",
+                    CellStatus.INVALID_USER, "Check username in Excel", "Missing Codeforces handle"
+            );
         }
         if (!VALID_HANDLE.matcher(handle).matches()) {
-            return ContestStudentResult.error(registerNumber, studentName, handle, "Invalid Codeforces handle format");
+            return ContestStudentResult.error(
+                    registerNumber, studentName, handle,
+                    CellStatus.INVALID_USER, "Check username in Excel", "Invalid Codeforces handle format"
+            );
         }
 
         String encodedHandle = URLEncoder.encode(handle, StandardCharsets.UTF_8);
@@ -109,15 +118,16 @@ public class CodeforcesClient {
             String status = root.path("status").asText("");
             if (!"OK".equalsIgnoreCase(status)) {
                 String comment = root.path("comment").asText("Unknown Codeforces API error");
-                if (comment.toLowerCase(Locale.ROOT).contains("not found")) {
-                    return ContestStudentResult.error(registerNumber, studentName, handle, "Handle not found on Codeforces");
-                }
-                return ContestStudentResult.error(registerNumber, studentName, handle, comment);
+                CellStatus errStatus = classifyApiComment(comment);
+                return ContestStudentResult.error(registerNumber, studentName, handle, errStatus, hintFor(errStatus), comment);
             }
 
             JsonNode submissions = root.path("result");
             if (!submissions.isArray()) {
-                return ContestStudentResult.error(registerNumber, studentName, handle, "Incomplete response from Codeforces");
+                return ContestStudentResult.error(
+                        registerNumber, studentName, handle,
+                        CellStatus.INCOMPLETE, "Incomplete API data", "Incomplete response from Codeforces"
+                );
             }
 
             boolean attendedLive = false;
@@ -160,9 +170,20 @@ public class CodeforcesClient {
             );
         } catch (InterruptedException ex) {
             Thread.currentThread().interrupt();
-            return ContestStudentResult.error(registerNumber, studentName, handle, "Fetch interrupted");
+            return ContestStudentResult.error(
+                    registerNumber, studentName, handle,
+                    CellStatus.TEMP_ERROR, hintFor(CellStatus.TEMP_ERROR), "Fetch interrupted"
+            );
+        } catch (HttpBlockedException ex) {
+            return ContestStudentResult.error(
+                    registerNumber, studentName, handle,
+                    CellStatus.BLOCKED, hintFor(CellStatus.BLOCKED), ex.getMessage()
+            );
         } catch (Exception ex) {
-            return ContestStudentResult.error(registerNumber, studentName, handle, "Failed to fetch from Codeforces");
+            return ContestStudentResult.error(
+                    registerNumber, studentName, handle,
+                    CellStatus.TEMP_ERROR, hintFor(CellStatus.TEMP_ERROR), "Failed to fetch from Codeforces"
+            );
         }
     }
 
@@ -178,60 +199,28 @@ public class CodeforcesClient {
     ) {
         String handle = rawHandle == null ? "" : rawHandle.trim();
         if (handle.isEmpty()) {
-            return ContestStudentResult.error(registerNumber, studentName, "", "Missing Codeforces handle");
+            return ContestStudentResult.error(
+                    registerNumber, studentName, "",
+                    CellStatus.INVALID_USER, "Check username in Excel", "Missing Codeforces handle"
+            );
         }
         if (!VALID_HANDLE.matcher(handle).matches()) {
-            return ContestStudentResult.error(registerNumber, studentName, handle, "Invalid Codeforces handle format");
+            return ContestStudentResult.error(
+                    registerNumber, studentName, handle,
+                    CellStatus.INVALID_USER, "Check username in Excel", "Invalid Codeforces handle format"
+            );
         }
 
         long startEpochInclusive = startDate.atStartOfDay(IST).toEpochSecond();
         long endEpochExclusive = endDate.plusDays(1).atStartOfDay(IST).toEpochSecond();
-        String encodedHandle = URLEncoder.encode(handle, StandardCharsets.UTF_8);
-
-        Set<String> solvedProblems = new HashSet<>();
 
         try {
-            for (int page = 0; page < MAX_USER_STATUS_PAGES; page++) {
-                int from = page * USER_STATUS_PAGE_SIZE + 1;
-                String url = baseUrl() + "/user.status?handle=" + encodedHandle
-                        + "&from=" + from + "&count=" + USER_STATUS_PAGE_SIZE;
-
-                JsonNode root = getJsonWithRetry(url);
-                String status = root.path("status").asText("");
-                if (!"OK".equalsIgnoreCase(status)) {
-                    String comment = root.path("comment").asText("Unknown Codeforces API error");
-                    if (comment.toLowerCase(Locale.ROOT).contains("not found")) {
-                        return ContestStudentResult.error(registerNumber, studentName, handle, "Handle not found on Codeforces");
-                    }
-                    return ContestStudentResult.error(registerNumber, studentName, handle, comment);
-                }
-
-                JsonNode submissions = root.path("result");
-                if (!submissions.isArray()) {
-                    return ContestStudentResult.error(registerNumber, studentName, handle, "Incomplete response from Codeforces");
-                }
-
-                boolean reachedBeforeWindow = false;
-                for (JsonNode sub : submissions) {
-                    long createdAt = sub.path("creationTimeSeconds").asLong(-1);
-                    if (createdAt < 0) {
-                        continue;
-                    }
-                    if (createdAt >= endEpochExclusive) {
-                        continue;
-                    }
-                    if (createdAt < startEpochInclusive) {
-                        reachedBeforeWindow = true;
-                        break;
-                    }
-                    if ("OK".equalsIgnoreCase(sub.path("verdict").asText(""))) {
-                        solvedProblems.add(buildProblemKey(sub.path("problem")));
-                    }
-                }
-
-                if (submissions.size() < USER_STATUS_PAGE_SIZE || reachedBeforeWindow) {
-                    break;
-                }
+            SolvedFetchResult solved = fetchUniqueSolvedBetween(handle, startEpochInclusive, endEpochExclusive);
+            if (!solved.ok()) {
+                return ContestStudentResult.error(
+                        registerNumber, studentName, handle,
+                        solved.statusType(), hintFor(solved.statusType()), solved.errorNote()
+                );
             }
 
             String periodLabel = startDate.equals(endDate)
@@ -242,15 +231,204 @@ public class CodeforcesClient {
                     studentName,
                     handle,
                     "",
-                    String.valueOf(solvedProblems.size()),
+                    String.valueOf(solved.solvedCount()),
                     "Unique problems solved (" + periodLabel + " IST)"
             );
         } catch (InterruptedException ex) {
             Thread.currentThread().interrupt();
-            return ContestStudentResult.error(registerNumber, studentName, handle, "Fetch interrupted");
+            return ContestStudentResult.error(
+                    registerNumber, studentName, handle,
+                    CellStatus.TEMP_ERROR, hintFor(CellStatus.TEMP_ERROR), "Fetch interrupted"
+            );
+        } catch (HttpBlockedException ex) {
+            return ContestStudentResult.error(
+                    registerNumber, studentName, handle,
+                    CellStatus.BLOCKED, hintFor(CellStatus.BLOCKED), ex.getMessage()
+            );
         } catch (Exception ex) {
-            return ContestStudentResult.error(registerNumber, studentName, handle, "Failed to fetch from Codeforces");
+            return ContestStudentResult.error(
+                    registerNumber, studentName, handle,
+                    CellStatus.TEMP_ERROR, hintFor(CellStatus.TEMP_ERROR), "Failed to fetch from Codeforces"
+            );
         }
+    }
+
+    /**
+     * Fetches a student's Codeforces rating and optional all-time unique solved problem count (used for ranking).
+     */
+    public StudentPlatformStats fetchProfileStats(
+            String registerNumber,
+            String studentName,
+            String rawHandle
+    ) {
+        return fetchProfileStats(registerNumber, studentName, rawHandle, true);
+    }
+
+    /**
+     * Fetches a student's Codeforces rating and, when requested, their all-time unique solved count.
+     */
+    public StudentPlatformStats fetchProfileStats(
+            String registerNumber,
+            String studentName,
+            String rawHandle,
+            boolean includeSolvedCount
+    ) {
+        String handle = rawHandle == null ? "" : rawHandle.trim();
+        if (handle.isEmpty()) {
+            return StudentPlatformStats.error(
+                    registerNumber, studentName, "Codeforces", "",
+                    CellStatus.INVALID_USER, "Check username in Excel", "Missing Codeforces handle"
+            );
+        }
+        if (!VALID_HANDLE.matcher(handle).matches()) {
+            return StudentPlatformStats.error(
+                    registerNumber, studentName, "Codeforces", handle,
+                    CellStatus.INVALID_USER, "Check username in Excel", "Invalid Codeforces handle format"
+            );
+        }
+
+        String encodedHandle = URLEncoder.encode(handle, StandardCharsets.UTF_8);
+        String userInfoUrl = baseUrl() + "/user.info?handles=" + encodedHandle;
+
+        try {
+            JsonNode infoRoot = getJsonWithRetry(userInfoUrl);
+            String infoStatus = infoRoot.path("status").asText("");
+            if (!"OK".equalsIgnoreCase(infoStatus)) {
+                String comment = infoRoot.path("comment").asText("Unknown Codeforces API error");
+                CellStatus errStatus = classifyApiComment(comment);
+                String cleanNote = errStatus == CellStatus.INVALID_USER ? "Handle not found on Codeforces" : comment;
+                return StudentPlatformStats.error(
+                        registerNumber, studentName, "Codeforces", handle,
+                        errStatus, hintFor(errStatus), cleanNote
+                );
+            }
+
+            JsonNode infoResult = infoRoot.path("result");
+            if (!infoResult.isArray() || infoResult.isEmpty()) {
+                return StudentPlatformStats.error(
+                        registerNumber, studentName, "Codeforces", handle,
+                        CellStatus.INCOMPLETE, hintFor(CellStatus.INCOMPLETE), "Incomplete response from Codeforces"
+                );
+            }
+
+            JsonNode userNode = infoResult.get(0);
+            boolean hasRating = userNode.has("rating") && !userNode.path("rating").isNull();
+            Double rating = hasRating ? userNode.path("rating").asDouble() : null;
+
+            Integer totalSolved = null;
+            if (includeSolvedCount) {
+                SolvedFetchResult solved = fetchUniqueSolvedBetween(handle, 0L, Long.MAX_VALUE);
+                if (!solved.ok()) {
+                    return StudentPlatformStats.error(
+                            registerNumber, studentName, "Codeforces", handle,
+                            solved.statusType(), hintFor(solved.statusType()), solved.errorNote()
+                    );
+                }
+                totalSolved = solved.solvedCount();
+            }
+
+            return new StudentPlatformStats(
+                    registerNumber,
+                    studentName,
+                    "Codeforces",
+                    handle,
+                    rating,
+                    totalSolved,
+                    hasRating,
+                    false,
+                    hasRating ? "OK" : "Unrated on Codeforces"
+            );
+        } catch (InterruptedException ex) {
+            Thread.currentThread().interrupt();
+            return StudentPlatformStats.error(
+                    registerNumber, studentName, "Codeforces", handle,
+                    CellStatus.TEMP_ERROR, hintFor(CellStatus.TEMP_ERROR), "Fetch interrupted"
+            );
+        } catch (HttpBlockedException ex) {
+            return StudentPlatformStats.error(
+                    registerNumber, studentName, "Codeforces", handle,
+                    CellStatus.BLOCKED, hintFor(CellStatus.BLOCKED), ex.getMessage()
+            );
+        } catch (Exception ex) {
+            return StudentPlatformStats.error(
+                    registerNumber, studentName, "Codeforces", handle,
+                    CellStatus.TEMP_ERROR, hintFor(CellStatus.TEMP_ERROR), "Failed to fetch from Codeforces"
+            );
+        }
+    }
+
+    private SolvedFetchResult fetchUniqueSolvedBetween(
+            String handle,
+            long startEpochInclusive,
+            long endEpochExclusive
+    ) throws IOException, InterruptedException {
+        String encodedHandle = URLEncoder.encode(handle, StandardCharsets.UTF_8);
+        Set<String> solvedProblems = new HashSet<>();
+
+        for (int page = 0; page < MAX_USER_STATUS_PAGES; page++) {
+            int from = page * USER_STATUS_PAGE_SIZE + 1;
+            String url = baseUrl() + "/user.status?handle=" + encodedHandle
+                    + "&from=" + from + "&count=" + USER_STATUS_PAGE_SIZE;
+
+            JsonNode root = getJsonWithRetry(url);
+            String status = root.path("status").asText("");
+            if (!"OK".equalsIgnoreCase(status)) {
+                String comment = root.path("comment").asText("Unknown Codeforces API error");
+                CellStatus errStatus = classifyApiComment(comment);
+                String note = errStatus == CellStatus.INVALID_USER ? "Handle not found on Codeforces" : comment;
+                return new SolvedFetchResult(false, 0, errStatus, note);
+            }
+
+            JsonNode submissions = root.path("result");
+            if (!submissions.isArray()) {
+                return new SolvedFetchResult(false, 0, CellStatus.INCOMPLETE, "Incomplete response from Codeforces");
+            }
+
+            boolean reachedBeforeWindow = false;
+            for (JsonNode sub : submissions) {
+                long createdAt = sub.path("creationTimeSeconds").asLong(-1);
+                if (createdAt < 0 || createdAt >= endEpochExclusive) {
+                    continue;
+                }
+                if (createdAt < startEpochInclusive) {
+                    reachedBeforeWindow = true;
+                    break;
+                }
+                if ("OK".equalsIgnoreCase(sub.path("verdict").asText(""))) {
+                    solvedProblems.add(buildProblemKey(sub.path("problem")));
+                }
+            }
+
+            if (submissions.size() < USER_STATUS_PAGE_SIZE || reachedBeforeWindow) {
+                break;
+            }
+        }
+
+        return new SolvedFetchResult(true, solvedProblems.size(), CellStatus.SUCCESS, "");
+    }
+
+    private CellStatus classifyApiComment(String comment) {
+        String lower = comment == null ? "" : comment.toLowerCase(Locale.ROOT);
+        if (lower.contains("not found")) {
+            return CellStatus.INVALID_USER;
+        }
+        if (lower.contains("limit")) {
+            return CellStatus.BLOCKED;
+        }
+        return CellStatus.TEMP_ERROR;
+    }
+
+    private String hintFor(CellStatus status) {
+        return switch (status) {
+            case INVALID_USER -> "Check username in Excel";
+            case BLOCKED -> "Rate limit — use Retry failed only";
+            case TEMP_ERROR -> "Temporary failure — use Retry failed only";
+            case INCOMPLETE -> "Incomplete API response";
+            case SUCCESS -> "";
+        };
+    }
+
+    private record SolvedFetchResult(boolean ok, int solvedCount, CellStatus statusType, String errorNote) {
     }
 
     private String buildProblemKey(JsonNode problem) {
@@ -310,41 +488,54 @@ public class CodeforcesClient {
     }
 
     private JsonNode getJsonWithRetry(String url) throws IOException, InterruptedException {
-        IOException lastIo = null;
-        for (int attempt = 0; attempt <= MAX_RETRIES; attempt++) {
-            respectRateLimit();
-            if (attempt > 0) {
-                Thread.sleep(2_500L * attempt);
-            }
-
-            HttpRequest request = HttpRequest.newBuilder(URI.create(url))
-                    .timeout(Duration.ofSeconds(15))
-                    .header("Accept", "application/json")
-                    .GET()
-                    .build();
-
-            try {
-                HttpResponse<String> response = httpClient.send(request, HttpResponse.BodyHandlers.ofString());
-                int code = response.statusCode();
-
-                if (code == 429 || code == 502 || code == 503 || code == 504) {
-                    lastIo = new IOException("Transient HTTP " + code);
-                    continue;
+        synchronized (requestSerialLock) {
+            IOException lastIo = null;
+            for (int attempt = 0; attempt <= MAX_RETRIES; attempt++) {
+                respectRateLimit();
+                if (attempt > 0) {
+                    Thread.sleep(2_500L * attempt);
                 }
 
-                JsonNode root = objectMapper.readTree(response.body());
-                String comment = root.path("comment").asText("");
-                if (!"OK".equalsIgnoreCase(root.path("status").asText(""))
-                        && comment.toLowerCase(Locale.ROOT).contains("limit")
-                        && attempt < MAX_RETRIES) {
-                    continue;
+                HttpRequest request = HttpRequest.newBuilder(URI.create(url))
+                        .timeout(Duration.ofSeconds(15))
+                        .header("Accept", "application/json")
+                        .GET()
+                        .build();
+
+                try {
+                    HttpResponse<String> response = httpClient.send(request, HttpResponse.BodyHandlers.ofString());
+                    int code = response.statusCode();
+
+                    if (code == 403 || code == 429) {
+                        lastIo = new HttpBlockedException("Codeforces blocked request (HTTP " + code + ")");
+                        continue;
+                    }
+                    if (code == 502 || code == 503 || code == 504) {
+                        lastIo = new IOException("Transient HTTP " + code);
+                        continue;
+                    }
+
+                    JsonNode root = objectMapper.readTree(response.body());
+                    String comment = root.path("comment").asText("");
+                    if (!"OK".equalsIgnoreCase(root.path("status").asText(""))
+                            && comment.toLowerCase(Locale.ROOT).contains("limit")
+                            && attempt < MAX_RETRIES) {
+                        lastIo = new HttpBlockedException(comment);
+                        continue;
+                    }
+                    return root;
+                } catch (IOException ex) {
+                    lastIo = ex;
                 }
-                return root;
-            } catch (IOException ex) {
-                lastIo = ex;
             }
+            throw lastIo != null ? lastIo : new IOException("Codeforces request failed");
         }
-        throw lastIo != null ? lastIo : new IOException("Codeforces request failed");
+    }
+
+    private static final class HttpBlockedException extends IOException {
+        private HttpBlockedException(String message) {
+            super(message);
+        }
     }
 
     private void respectRateLimit() throws InterruptedException {

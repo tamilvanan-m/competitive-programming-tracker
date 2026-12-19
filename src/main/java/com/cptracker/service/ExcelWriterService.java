@@ -2,6 +2,9 @@ package com.cptracker.service;
 
 import com.cptracker.model.ContestStudentResult;
 import com.cptracker.model.FetchTaskStatus;
+import com.cptracker.model.RankingResult;
+import com.cptracker.model.RankingRow;
+import com.cptracker.service.RankingService;
 import org.apache.poi.ss.usermodel.BorderStyle;
 import org.apache.poi.ss.usermodel.Cell;
 import org.apache.poi.ss.usermodel.CellStyle;
@@ -59,9 +62,22 @@ public class ExcelWriterService {
              XSSFWorkbook workbook = new XSSFWorkbook(is);
              ByteArrayOutputStream out = new ByteArrayOutputStream()) {
 
-            Sheet sheet = excelParserService.resolveSelectedSheets(workbook, List.of(platform)).get(platform);
             DataFormatter formatter = new DataFormatter();
-            ExcelParserService.HeaderMatch header = excelParserService.findHeaderRow(sheet, platform, formatter);
+            ExcelParserService.PlatformSheetSource source = excelParserService.resolvePlatformSource(
+                    workbook, platform, formatter
+            );
+
+            Sheet sheet;
+            ExcelParserService.HeaderMatch header;
+            if (source.fromGeneralSheet()) {
+                sheet = createPlatformSheetFromGeneral(workbook, platform, source, formatter);
+                header = new ExcelParserService.HeaderMatch(
+                        0, 0, 1, 2, List.of("Register Number", "Name", platform + " ID")
+                );
+            } else {
+                sheet = source.sheet();
+                header = source.header();
+            }
 
             FontSpec dataFontSpec = detectFontSpec(workbook, sheet, header.rowIndex() + 1, header.userIdx());
             FontSpec headerFontSpec = detectFontSpec(workbook, sheet, header.rowIndex(), header.userIdx());
@@ -126,6 +142,241 @@ public class ExcelWriterService {
 
             workbook.write(out);
             return out.toByteArray();
+        }
+    }
+
+    /**
+     * Creates a dedicated "<Platform>" sheet on first download when the workbook only has a general student sheet.
+     */
+    private Sheet createPlatformSheetFromGeneral(
+            XSSFWorkbook workbook,
+            String platform,
+            ExcelParserService.PlatformSheetSource source,
+            DataFormatter formatter
+    ) {
+        Sheet generalSheet = source.sheet();
+        ExcelParserService.HeaderMatch generalHeader = source.header();
+        FontSpec fontSpec = detectFontSpec(workbook, generalSheet, generalHeader.rowIndex() + 1, generalHeader.userIdx());
+
+        Sheet created = workbook.createSheet(platform);
+        CellStyle headerStyle = createHeaderCellStyle(workbook, fontSpec);
+        CellStyle plainStyle = createDataCellStyle(workbook, fontSpec, false, null);
+
+        Row headerRow = created.createRow(0);
+        writeStyledString(headerRow, 0, "Register Number", headerStyle);
+        writeStyledString(headerRow, 1, "Name", headerStyle);
+        writeStyledString(headerRow, 2, platform + " ID", headerStyle);
+
+        int targetRowIdx = 1;
+        int firstDataRow = generalHeader.rowIndex() + 1;
+        int lastRow = generalSheet.getLastRowNum();
+        for (int r = firstDataRow; r <= lastRow; r++) {
+            Row srcRow = generalSheet.getRow(r);
+            if (srcRow == null) {
+                continue;
+            }
+            String regNo = excelParserService.readCell(srcRow, generalHeader.regIdx(), formatter);
+            String name = excelParserService.readCell(srcRow, generalHeader.nameIdx(), formatter);
+            String handle = excelParserService.readCell(srcRow, generalHeader.userIdx(), formatter);
+
+            if (regNo.isEmpty() && name.isEmpty() && handle.isEmpty()) {
+                continue;
+            }
+            if (regNo.isEmpty() && excelParserService.isSummaryFooterRow(handle)) {
+                break;
+            }
+            if (regNo.isEmpty()) {
+                continue;
+            }
+
+            Row dstRow = created.createRow(targetRowIdx++);
+            writeStyledString(dstRow, 0, regNo, plainStyle);
+            writeStyledString(dstRow, 1, name, plainStyle);
+            writeStyledString(dstRow, 2, handle, plainStyle);
+        }
+
+        created.setColumnWidth(0, 18 * 256);
+        created.setColumnWidth(1, 26 * 256);
+        created.setColumnWidth(2, 22 * 256);
+        return created;
+    }
+
+    /**
+     * Builds a styled .xlsx workbook containing Combined (if multi-platform) and per-platform ranking sheets.
+     */
+    public byte[] buildRankingWorkbook(RankingResult ranking) throws IOException {
+        boolean isRating = RankingService.METRIC_RATING.equals(ranking.metric());
+
+        try (XSSFWorkbook workbook = new XSSFWorkbook();
+             ByteArrayOutputStream out = new ByteArrayOutputStream()) {
+
+            FontSpec fontSpec = new FontSpec(DEFAULT_FONT_NAME, DEFAULT_FONT_SIZE);
+            CellStyle headerStyle = createHeaderCellStyle(workbook, fontSpec);
+            CellStyle plainStyle = createDataCellStyle(workbook, fontSpec, false, null);
+            CellStyle boldStyle = createDataCellStyle(workbook, fontSpec, true, null);
+            CellStyle errorStyle = createDataCellStyle(workbook, fontSpec, true, new byte[]{(byte) 254, (byte) 226, (byte) 226});
+
+            if (ranking.platforms().size() > 1) {
+                writeCombinedRankingSheet(workbook, ranking, isRating, headerStyle, plainStyle, boldStyle, errorStyle);
+            }
+            for (String platform : ranking.platforms()) {
+                writeSinglePlatformRankingSheet(
+                        workbook,
+                        platform,
+                        ranking.platformRows().getOrDefault(platform, List.of()),
+                        isRating,
+                        headerStyle,
+                        plainStyle,
+                        boldStyle,
+                        errorStyle
+                );
+            }
+
+            workbook.write(out);
+            return out.toByteArray();
+        }
+    }
+
+    private void writeCombinedRankingSheet(
+            XSSFWorkbook workbook,
+            RankingResult ranking,
+            boolean isRating,
+            CellStyle headerStyle,
+            CellStyle plainStyle,
+            CellStyle boldStyle,
+            CellStyle errorStyle
+    ) {
+        Sheet sheet = workbook.createSheet("Combined Ranking");
+        List<String> platforms = ranking.platforms();
+
+        Row header = sheet.createRow(0);
+        int col = 0;
+        writeStyledString(header, col++, "Rank", headerStyle);
+        writeStyledString(header, col++, "Register Number", headerStyle);
+        writeStyledString(header, col++, "Student Name", headerStyle);
+        for (String p : platforms) {
+            writeStyledString(header, col++, p + " Handle", headerStyle);
+            writeStyledString(header, col++, isRating ? p + " Rating" : p + " Solved", headerStyle);
+            if (isRating) {
+                writeStyledString(header, col++, p + " Scaled (/100)", headerStyle);
+            }
+        }
+        writeStyledString(header, col++, isRating ? "Combined Score (/100)" : "Total Solved", headerStyle);
+        writeStyledString(header, col++, "Notes", headerStyle);
+
+        int totalCols = col;
+        List<RankingRow> rows = ranking.combinedRows();
+        for (int r = 0; r < rows.size(); r++) {
+            RankingRow item = rows.get(r);
+            Row row = sheet.createRow(r + 1);
+            int c = 0;
+            writeStyledString(row, c++, item.rankDisplay(), item.hasError() ? errorStyle : boldStyle);
+            writeStyledString(row, c++, item.registerNumber(), plainStyle);
+            writeStyledString(row, c++, item.studentName(), plainStyle);
+
+            for (String p : platforms) {
+                writeStyledString(row, c++, item.handles().getOrDefault(p, ""), plainStyle);
+                String rawVal = item.rawDisplayByPlatform().getOrDefault(p, "");
+                boolean cellFailed = "Partial".equals(rawVal) || "Check username".equals(rawVal)
+                        || "Incomplete".equals(rawVal) || "Error".equalsIgnoreCase(rawVal);
+                writeRankingMetricCell(row, c++, rawVal, cellFailed ? errorStyle : plainStyle);
+                if (isRating) {
+                    Double scaled = item.scaledByPlatform().get(p);
+                    if (scaled != null) {
+                        writeStyledNumber(row, c++, scaled, plainStyle);
+                    } else {
+                        writeStyledString(row, c++, cellFailed ? rawVal : "Incomplete", errorStyle);
+                    }
+                }
+            }
+
+            if (item.hasError() || item.scoreValue() == null) {
+                writeStyledString(row, c++, item.scoreDisplay(), errorStyle);
+            } else if (isRating) {
+                writeStyledNumber(row, c++, item.scoreValue(), boldStyle);
+            } else {
+                writeStyledNumber(row, c++, Math.round(item.scoreValue()), boldStyle);
+            }
+            writeStyledString(row, c++, item.notes(), plainStyle);
+        }
+
+        autoSizeRankingSheet(sheet, totalCols);
+    }
+
+    private void writeSinglePlatformRankingSheet(
+            XSSFWorkbook workbook,
+            String platform,
+            List<RankingRow> rows,
+            boolean isRating,
+            CellStyle headerStyle,
+            CellStyle plainStyle,
+            CellStyle boldStyle,
+            CellStyle errorStyle
+    ) {
+        Sheet sheet = workbook.createSheet(platform + " Ranking");
+        Row header = sheet.createRow(0);
+        int col = 0;
+        writeStyledString(header, col++, "Rank", headerStyle);
+        writeStyledString(header, col++, "Register Number", headerStyle);
+        writeStyledString(header, col++, "Student Name", headerStyle);
+        writeStyledString(header, col++, platform + " Handle", headerStyle);
+        writeStyledString(header, col++, isRating ? "Rating" : "Problems Solved", headerStyle);
+        if (isRating) {
+            writeStyledString(header, col++, "Scaled (/100)", headerStyle);
+        }
+        writeStyledString(header, col++, "Notes", headerStyle);
+
+        int totalCols = col;
+        for (int r = 0; r < rows.size(); r++) {
+            RankingRow item = rows.get(r);
+            Row row = sheet.createRow(r + 1);
+            int c = 0;
+            writeStyledString(row, c++, item.rankDisplay(), item.hasError() ? errorStyle : boldStyle);
+            writeStyledString(row, c++, item.registerNumber(), plainStyle);
+            writeStyledString(row, c++, item.studentName(), plainStyle);
+            writeStyledString(row, c++, item.handles().getOrDefault(platform, ""), plainStyle);
+
+            String rawVal = item.rawDisplayByPlatform().getOrDefault(platform, "");
+            writeRankingMetricCell(row, c++, rawVal, item.hasError() ? errorStyle : boldStyle);
+            if (isRating) {
+                Double scaled = item.scaledByPlatform().get(platform);
+                if (scaled != null) {
+                    writeStyledNumber(row, c++, scaled, plainStyle);
+                } else {
+                    writeStyledString(row, c++, rawVal.isEmpty() ? "Incomplete" : rawVal, errorStyle);
+                }
+            }
+            writeStyledString(row, c++, item.notes(), plainStyle);
+        }
+
+        autoSizeRankingSheet(sheet, totalCols);
+    }
+
+    private void writeStyledString(Row row, int colIdx, String value, CellStyle style) {
+        Cell cell = getOrCreateCell(row, colIdx);
+        cell.setCellValue(value != null ? value : "");
+        cell.setCellStyle(style);
+    }
+
+    private void writeStyledNumber(Row row, int colIdx, double value, CellStyle style) {
+        Cell cell = getOrCreateCell(row, colIdx);
+        cell.setCellValue(value);
+        cell.setCellStyle(style);
+    }
+
+    private void writeRankingMetricCell(Row row, int colIdx, String rawVal, CellStyle style) {
+        if (rawVal != null && rawVal.matches("^-?\\d+(\\.\\d+)?$")) {
+            writeStyledNumber(row, colIdx, Double.parseDouble(rawVal), style);
+        } else {
+            writeStyledString(row, colIdx, rawVal, style);
+        }
+    }
+
+    private void autoSizeRankingSheet(Sheet sheet, int columnCount) {
+        for (int c = 0; c < columnCount; c++) {
+            sheet.autoSizeColumn(c);
+            int padded = Math.min(12_000, sheet.getColumnWidth(c) + 700);
+            sheet.setColumnWidth(c, padded);
         }
     }
 

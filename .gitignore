@@ -1,3 +1,7 @@
+# Node / Frontend dependencies (build output goes to src/main/resources/static)
+frontend/node_modules/
+frontend/.vite/
+
 # Maven build output
 target/
 

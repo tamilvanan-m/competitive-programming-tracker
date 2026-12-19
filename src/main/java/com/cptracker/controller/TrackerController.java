@@ -1,6 +1,8 @@
 package com.cptracker.controller;
 
 import com.cptracker.config.TrackerProperties;
+import com.cptracker.model.CodeChefContest;
+import com.cptracker.model.CodeChefContestFetchRequest;
 import com.cptracker.model.CodeforcesContest;
 import com.cptracker.model.ContestFetchRequest;
 import com.cptracker.model.DateRangeFetchRequest;
@@ -8,12 +10,16 @@ import com.cptracker.model.FetchTaskStatus;
 import com.cptracker.model.LeetCodeContest;
 import com.cptracker.model.LeetCodeContestFetchRequest;
 import com.cptracker.model.ParseResult;
+import com.cptracker.model.RankingRequest;
+import com.cptracker.model.RankingTaskStatus;
 import com.cptracker.service.ExcelParserService;
 import com.cptracker.service.ExcelValidationException;
 import com.cptracker.service.ExcelWriterService;
 import com.cptracker.service.JobStorageService;
 import com.cptracker.service.PlatformQueueService;
+import com.cptracker.service.RankingService;
 import com.cptracker.service.UploadRateLimiter;
+import com.cptracker.service.client.CodeChefClient;
 import com.cptracker.service.client.CodeforcesClient;
 import com.cptracker.service.client.LeetCodeClient;
 import jakarta.servlet.http.HttpServletRequest;
@@ -56,7 +62,9 @@ public class TrackerController {
     private final UploadRateLimiter uploadRateLimiter;
     private final CodeforcesClient codeforcesClient;
     private final LeetCodeClient leetCodeClient;
+    private final CodeChefClient codeChefClient;
     private final PlatformQueueService platformQueueService;
+    private final RankingService rankingService;
     private final TrackerProperties properties;
 
     public TrackerController(
@@ -66,7 +74,9 @@ public class TrackerController {
             UploadRateLimiter uploadRateLimiter,
             CodeforcesClient codeforcesClient,
             LeetCodeClient leetCodeClient,
+            CodeChefClient codeChefClient,
             PlatformQueueService platformQueueService,
+            RankingService rankingService,
             TrackerProperties properties
     ) {
         this.excelParserService = excelParserService;
@@ -75,7 +85,9 @@ public class TrackerController {
         this.uploadRateLimiter = uploadRateLimiter;
         this.codeforcesClient = codeforcesClient;
         this.leetCodeClient = leetCodeClient;
+        this.codeChefClient = codeChefClient;
         this.platformQueueService = platformQueueService;
+        this.rankingService = rankingService;
         this.properties = properties;
     }
 
@@ -302,6 +314,69 @@ public class TrackerController {
     }
 
     /**
+     * Lists CodeChef past contests starting on the requested IST date.
+     */
+    @GetMapping("/codechef/contests")
+    public ResponseEntity<?> getCodeChefContests(@RequestParam("date") String dateStr) {
+        LocalDate istDate;
+        try {
+            istDate = LocalDate.parse(dateStr.trim());
+        } catch (DateTimeParseException ex) {
+            return ResponseEntity.badRequest().body(Map.of("error", "Please choose a valid contest date (YYYY-MM-DD)."));
+        }
+
+        try {
+            List<CodeChefContest> contests = codeChefClient.getContestsOnIstDate(istDate);
+            return ResponseEntity.ok(Map.of("date", istDate.toString(), "contests", contests));
+        } catch (IllegalStateException ex) {
+            return ResponseEntity.status(HttpStatus.BAD_GATEWAY).body(Map.of("error", ex.getMessage()));
+        }
+    }
+
+    /**
+     * Queues a background CodeChef contest fetch for an uploaded job and returns the task ID immediately.
+     */
+    @PostMapping("/jobs/{jobId}/codechef/contest")
+    public ResponseEntity<?> startCodeChefContestFetch(
+            @PathVariable String jobId,
+            @RequestBody CodeChefContestFetchRequest body
+    ) {
+        boolean hasCode = body != null && body.contestCode() != null && !body.contestCode().isBlank();
+        boolean hasName = body != null && body.contestName() != null && !body.contestName().isBlank();
+        if (!hasCode && !hasName) {
+            return ResponseEntity.badRequest().body(Map.of("error", "Please select a valid CodeChef contest."));
+        }
+
+        Path inputFile = jobStorageService.getInputFile(jobId);
+        if (inputFile == null) {
+            return ResponseEntity.status(HttpStatus.NOT_FOUND).body(
+                    Map.of("error", "Upload session expired or not found. Please upload your .xlsx file again.")
+            );
+        }
+
+        String contestCode = hasCode ? body.contestCode().trim() : "";
+        String contestName = hasName ? body.contestName().trim() : contestCode;
+        String contestDate = body.contestDate() != null ? body.contestDate().trim() : "";
+
+        jobStorageService.touchJob(jobId);
+        ParseResult ccParsed = excelParserService.parse(
+                jobId,
+                inputFile.getFileName().toString(),
+                inputFile,
+                List.of("CodeChef")
+        );
+
+        FetchTaskStatus status = platformQueueService.enqueueCodeChefContest(
+                jobId,
+                contestDate,
+                contestCode,
+                contestName,
+                ccParsed.students()
+        );
+        return ResponseEntity.status(HttpStatus.ACCEPTED).body(status);
+    }
+
+    /**
      * Polls live task progress; exempt from the upload rate limiter.
      */
     @GetMapping("/progress/{taskId}")
@@ -345,9 +420,10 @@ public class TrackerController {
         byte[] updatedBytes = excelWriterService.writeResults(inputFile, targetPlatform, task);
 
         platformQueueService.removeTasksForJob(jobId);
+        rankingService.removeTasksForJob(jobId);
         jobStorageService.deleteJob(jobId);
 
-        String downloadName = buildUpdatedFilename(filename);
+        String downloadName = buildUpdatedFilename(filename, "_updated.xlsx");
         return ResponseEntity.ok()
                 .header(HttpHeaders.CONTENT_DISPOSITION, "attachment; filename=\"" + downloadName + "\"")
                 .contentType(MediaType.parseMediaType(
@@ -356,17 +432,190 @@ public class TrackerController {
                 .body(updatedBytes);
     }
 
-    private String buildUpdatedFilename(String rawFilename) {
+    private String buildUpdatedFilename(String rawFilename, String suffix) {
         if (rawFilename == null || rawFilename.isBlank()) {
-            return "cp_tracker_updated.xlsx";
+            return "cp_tracker" + suffix;
         }
         String base = Path.of(rawFilename).getFileName().toString()
                 .replaceAll("(?i)\\.xlsx$", "")
                 .replaceAll("[^A-Za-z0-9._-]", "_");
         if (base.isBlank()) {
-            return "cp_tracker_updated.xlsx";
+            return "cp_tracker" + suffix;
         }
-        return base + "_updated.xlsx";
+        return base + suffix;
+    }
+
+    /**
+     * Queues a background per-platform and combined ranking task for an uploaded workbook.
+     */
+    @PostMapping("/jobs/{jobId}/ranking")
+    public ResponseEntity<?> startRanking(
+            @PathVariable String jobId,
+            @RequestBody RankingRequest body
+    ) {
+        Path inputFile = jobStorageService.getInputFile(jobId);
+        if (inputFile == null) {
+            return ResponseEntity.status(HttpStatus.NOT_FOUND).body(
+                    Map.of("error", "Upload session expired or not found. Please upload your .xlsx file again.")
+            );
+        }
+
+        List<String> selectedPlatforms = filterSupportedPlatforms(body != null ? body.platforms() : null);
+        if (selectedPlatforms.isEmpty()) {
+            return ResponseEntity.badRequest().body(Map.of("error", "Please select at least one platform to rank."));
+        }
+
+        String metric = body != null && body.metric() != null ? body.metric().trim().toUpperCase() : "";
+        if (!RankingService.METRIC_RATING.equals(metric)
+                && !RankingService.METRIC_SOLVED_ALL_TIME.equals(metric)
+                && !RankingService.METRIC_SOLVED_DATE_RANGE.equals(metric)) {
+            return ResponseEntity.badRequest().body(Map.of("error", "Invalid ranking metric selected."));
+        }
+
+        LocalDate startDate = null;
+        LocalDate endDate = null;
+        if (RankingService.METRIC_SOLVED_DATE_RANGE.equals(metric)) {
+            if (selectedPlatforms.size() != 1 || !"Codeforces".equals(selectedPlatforms.get(0))) {
+                return ResponseEntity.badRequest().body(Map.of(
+                        "error",
+                        "Date Range solved ranking is only supported for Codeforces. Select only Codeforces or choose Rating / All-time Solved."
+                ));
+            }
+            if (body.startDate() == null || body.startDate().isBlank()) {
+                return ResponseEntity.badRequest().body(Map.of("error", "Please choose a valid start date (YYYY-MM-DD)."));
+            }
+            try {
+                startDate = LocalDate.parse(body.startDate().trim());
+                endDate = (body.endDate() == null || body.endDate().isBlank())
+                        ? startDate
+                        : LocalDate.parse(body.endDate().trim());
+            } catch (DateTimeParseException ex) {
+                return ResponseEntity.badRequest().body(Map.of("error", "Please choose valid dates (YYYY-MM-DD)."));
+            }
+            if (endDate.isBefore(startDate)) {
+                return ResponseEntity.badRequest().body(Map.of("error", "End date cannot be earlier than start date."));
+            }
+        }
+
+        jobStorageService.touchJob(jobId);
+        ParseResult parsed = excelParserService.parse(
+                jobId,
+                inputFile.getFileName().toString(),
+                inputFile,
+                selectedPlatforms
+        );
+
+        RankingTaskStatus status = rankingService.enqueueRankingTask(
+                jobId, selectedPlatforms, metric, startDate, endDate, parsed.students()
+        );
+        return ResponseEntity.status(HttpStatus.ACCEPTED).body(status);
+    }
+
+    /**
+     * Polls live ranking progress; exempt from the upload rate limiter.
+     */
+    @GetMapping("/ranking/progress/{taskId}")
+    public ResponseEntity<?> getRankingProgress(@PathVariable String taskId) {
+        RankingTaskStatus status = rankingService.getProgress(taskId);
+        if (status == null) {
+            return ResponseEntity.status(HttpStatus.NOT_FOUND)
+                    .body(Map.of("error", "Ranking task not found or expired."));
+        }
+        return ResponseEntity.ok(status);
+    }
+
+    /**
+     * Exports the computed ranking tables as an .xlsx workbook and deletes the user's temporary folder.
+     */
+    @GetMapping("/jobs/{jobId}/ranking/download/{taskId}")
+    public ResponseEntity<?> downloadRankingExcel(
+            @PathVariable String jobId,
+            @PathVariable String taskId,
+            @RequestParam(value = "filename", required = false) String filename
+    ) throws IOException {
+        Path inputFile = jobStorageService.getInputFile(jobId);
+        if (inputFile == null) {
+            return ResponseEntity.status(HttpStatus.NOT_FOUND)
+                    .body(Map.of("error", "Upload session expired or already deleted. Please upload your .xlsx file again."));
+        }
+
+        RankingTaskStatus task = rankingService.getProgress(taskId);
+        if (task == null || !jobId.equals(task.jobId())) {
+            return ResponseEntity.status(HttpStatus.NOT_FOUND)
+                    .body(Map.of("error", "Ranking task not found or expired."));
+        }
+        if (!"COMPLETED".equals(task.status()) || task.ranking() == null) {
+            return ResponseEntity.status(HttpStatus.CONFLICT)
+                    .body(Map.of("error", "Rankings are not ready yet. Please wait until computation completes."));
+        }
+
+        byte[] rankingBytes = excelWriterService.buildRankingWorkbook(task.ranking());
+
+        platformQueueService.removeTasksForJob(jobId);
+        rankingService.removeTasksForJob(jobId);
+        jobStorageService.deleteJob(jobId);
+
+        String downloadName = buildUpdatedFilename(filename, "_ranking.xlsx");
+        return ResponseEntity.ok()
+                .header(HttpHeaders.CONTENT_DISPOSITION, "attachment; filename=\"" + downloadName + "\"")
+                .contentType(MediaType.parseMediaType(
+                        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+                ))
+                .body(rankingBytes);
+    }
+
+    /**
+     * Re-runs only failed (Error) students for a completed fetch task, preserving already-succeeded cells.
+     */
+    @PostMapping("/jobs/{jobId}/retry/{taskId}")
+    public ResponseEntity<?> retryFailedTask(
+            @PathVariable String jobId,
+            @PathVariable String taskId
+    ) {
+        if (jobStorageService.getInputFile(jobId) == null) {
+            return ResponseEntity.status(HttpStatus.NOT_FOUND).body(
+                    Map.of("error", "Upload session expired or not found. Please upload your .xlsx file again.")
+            );
+        }
+        jobStorageService.touchJob(jobId);
+        try {
+            FetchTaskStatus status = platformQueueService.enqueueRetryFailed(jobId, taskId);
+            if (status == null) {
+                return ResponseEntity.status(HttpStatus.NOT_FOUND).body(
+                        Map.of("error", "Previous task not found or not yet completed.")
+                );
+            }
+            return ResponseEntity.status(HttpStatus.ACCEPTED).body(status);
+        } catch (IllegalStateException ex) {
+            return ResponseEntity.badRequest().body(Map.of("error", ex.getMessage()));
+        }
+    }
+
+    /**
+     * Re-runs only failed (Error) platform lookups for a completed ranking task, preserving succeeded cells.
+     */
+    @PostMapping("/jobs/{jobId}/ranking/retry/{taskId}")
+    public ResponseEntity<?> retryFailedRanking(
+            @PathVariable String jobId,
+            @PathVariable String taskId
+    ) {
+        if (jobStorageService.getInputFile(jobId) == null) {
+            return ResponseEntity.status(HttpStatus.NOT_FOUND).body(
+                    Map.of("error", "Upload session expired or not found. Please upload your .xlsx file again.")
+            );
+        }
+        jobStorageService.touchJob(jobId);
+        try {
+            RankingTaskStatus status = rankingService.enqueueRetryFailed(jobId, taskId);
+            if (status == null) {
+                return ResponseEntity.status(HttpStatus.NOT_FOUND).body(
+                        Map.of("error", "Previous ranking task not found or not yet completed.")
+                );
+            }
+            return ResponseEntity.status(HttpStatus.ACCEPTED).body(status);
+        } catch (IllegalStateException ex) {
+            return ResponseEntity.badRequest().body(Map.of("error", ex.getMessage()));
+        }
     }
 
     /**
@@ -375,6 +624,7 @@ public class TrackerController {
     @DeleteMapping("/jobs/{jobId}")
     public ResponseEntity<Map<String, String>> deleteJob(@PathVariable String jobId) {
         platformQueueService.removeTasksForJob(jobId);
+        rankingService.removeTasksForJob(jobId);
         jobStorageService.deleteJob(jobId);
         return ResponseEntity.ok(Map.of("status", "deleted"));
     }

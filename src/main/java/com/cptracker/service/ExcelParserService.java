@@ -64,17 +64,17 @@ public class ExcelParserService {
         try (InputStream is = Files.newInputStream(filePath);
              XSSFWorkbook workbook = new XSSFWorkbook(is)) {
 
-            Map<String, Sheet> matchedSheets = resolveSelectedSheets(workbook, selectedPlatforms);
+            DataFormatter formatter = new DataFormatter();
+            Map<String, PlatformSheetSource> matchedSources = resolveSelectedSources(workbook, selectedPlatforms, formatter);
 
             Map<String, UnifiedStudent> studentsByKey = new LinkedHashMap<>();
             Map<String, Integer> sheetCounts = new LinkedHashMap<>();
             List<String> warnings = new ArrayList<>();
-            DataFormatter formatter = new DataFormatter();
             int totalRows = 0;
 
             for (String platform : selectedPlatforms) {
-                Sheet sheet = matchedSheets.get(platform);
-                List<SheetRow> rows = parseSingleSheet(sheet, platform, formatter, warnings);
+                PlatformSheetSource source = matchedSources.get(platform);
+                List<SheetRow> rows = parseSingleSheet(source, platform, formatter, warnings);
 
                 totalRows += rows.size();
                 if (totalRows > properties.getMaxTotalRows()) {
@@ -164,6 +164,37 @@ public class ExcelParserService {
     }
 
     public Map<String, Sheet> resolveSelectedSheets(XSSFWorkbook workbook, List<String> selectedPlatforms) {
+        DataFormatter formatter = new DataFormatter();
+        Map<String, PlatformSheetSource> sources = resolveSelectedSources(workbook, selectedPlatforms, formatter);
+        Map<String, Sheet> matched = new LinkedHashMap<>();
+        sources.forEach((platform, source) -> matched.put(platform, source.sheet()));
+        return matched;
+    }
+
+    /**
+     * Resolves each selected platform either from its dedicated sheet or from a general multi-platform sheet.
+     */
+    public Map<String, PlatformSheetSource> resolveSelectedSources(
+            XSSFWorkbook workbook,
+            List<String> selectedPlatforms,
+            DataFormatter formatter
+    ) {
+        Map<String, PlatformSheetSource> resolved = new LinkedHashMap<>();
+        for (String platform : selectedPlatforms) {
+            resolved.put(platform, resolvePlatformSource(workbook, platform, formatter));
+        }
+        return resolved;
+    }
+
+    /**
+     * Finds the source sheet and header mapping for one platform: prefers a dedicated sheet,
+     * falling back to a single general sheet containing "<Platform> ID" / "<Platform> Username" / "<Platform> Handle".
+     */
+    public PlatformSheetSource resolvePlatformSource(
+            XSSFWorkbook workbook,
+            String platform,
+            DataFormatter formatter
+    ) {
         List<String> availableNames = new ArrayList<>();
         Map<String, Sheet> byLowerName = new HashMap<>();
 
@@ -174,35 +205,44 @@ public class ExcelParserService {
             byLowerName.putIfAbsent(normalizeText(name).toLowerCase(Locale.ROOT), sheet);
         }
 
-        Map<String, Sheet> matched = new LinkedHashMap<>();
-        List<String> missing = new ArrayList<>();
-        for (String platform : selectedPlatforms) {
-            Sheet found = byLowerName.get(platform.toLowerCase(Locale.ROOT));
-            if (found == null) {
-                missing.add(platform);
-            } else {
-                matched.put(platform, found);
+        Sheet dedicated = byLowerName.get(platform.toLowerCase(Locale.ROOT));
+        if (dedicated != null) {
+            HeaderMatch headerMatch = findHeaderRow(dedicated, platform, formatter);
+            return new PlatformSheetSource(dedicated, headerMatch, false);
+        }
+
+        for (int i = 0; i < workbook.getNumberOfSheets(); i++) {
+            Sheet candidate = workbook.getSheetAt(i);
+            String lowerSheetName = normalizeText(candidate.getSheetName()).toLowerCase(Locale.ROOT);
+            boolean isOtherPlatformSheet = SUPPORTED_PLATFORMS.stream()
+                    .anyMatch(p -> !p.equalsIgnoreCase(platform) && p.toLowerCase(Locale.ROOT).equals(lowerSheetName));
+            if (isOtherPlatformSheet || candidate.getPhysicalNumberOfRows() == 0) {
+                continue;
+            }
+
+            HeaderScan scan = scanHeaders(candidate, platform, formatter, false);
+            if (scan.exactMatch() != null) {
+                return new PlatformSheetSource(candidate, scan.exactMatch(), true);
             }
         }
 
-        if (!missing.isEmpty()) {
-            String foundText = availableNames.isEmpty() ? "(none)" : String.join(", ", availableNames);
-            throw new ExcelValidationException(
-                    "Missing sheet(s) for selected platform(s): " + String.join(", ", missing)
-                            + ". Sheets found in file: " + foundText + "."
-            );
-        }
-        return matched;
+        String foundText = availableNames.isEmpty() ? "(none)" : String.join(", ", availableNames);
+        throw new ExcelValidationException(
+                "Missing sheet for \"" + platform + "\". Add a \"" + platform
+                        + "\" sheet, or include \"" + platform + " ID\" in a general student sheet. Sheets found in file: "
+                        + foundText + "."
+        );
     }
 
     private List<SheetRow> parseSingleSheet(
-            Sheet sheet,
+            PlatformSheetSource source,
             String platform,
             DataFormatter formatter,
             List<String> warnings
     ) {
+        Sheet sheet = source.sheet();
         String sheetName = sheet.getSheetName();
-        HeaderMatch headerMatch = findHeaderRow(sheet, platform, formatter);
+        HeaderMatch headerMatch = source.header();
         int regIdx = headerMatch.regIdx();
         int nameIdx = headerMatch.nameIdx();
         int userIdx = headerMatch.userIdx();
@@ -280,10 +320,44 @@ public class ExcelParserService {
             throw new ExcelValidationException("Sheet \"" + sheet.getSheetName() + "\" is empty (missing header row).");
         }
 
+        HeaderScan scan = scanHeaders(sheet, platform, formatter, true);
+        if (scan.exactMatch() != null) {
+            return scan.exactMatch();
+        }
+
+        HeaderMatch bestPartial = scan.bestPartial();
+        List<String> missing = new ArrayList<>();
+        if (bestPartial == null || bestPartial.regIdx() < 0) {
+            missing.add("Register Number");
+        }
+        if (bestPartial == null || bestPartial.nameIdx() < 0) {
+            missing.add("Name");
+        }
+        if (bestPartial == null || bestPartial.userIdx() < 0) {
+            missing.add("Username (or " + platform + " ID)");
+        }
+
+        String foundText = (bestPartial == null || bestPartial.foundDisplay().isEmpty())
+                ? "(none)"
+                : String.join(", ", bestPartial.foundDisplay());
+
+        throw new ExcelValidationException(
+                "Sheet \"" + sheet.getSheetName() + "\" is missing required column(s): " + String.join(", ", missing)
+                        + ". Found columns: " + foundText
+                        + ". Expected: Register Number / REG NUMBER, Name, Username / " + platform + " ID."
+        );
+    }
+
+    private HeaderScan scanHeaders(
+            Sheet sheet,
+            String platform,
+            DataFormatter formatter,
+            boolean includeGenericUsername
+    ) {
         int startRow = sheet.getFirstRowNum();
         int endRow = Math.min(sheet.getLastRowNum(), startRow + MAX_HEADER_SCAN_ROWS - 1);
 
-        List<String> usernameAliases = buildUsernameAliases(platform);
+        List<String> usernameAliases = buildUsernameAliases(platform, includeGenericUsername);
         HeaderMatch bestPartial = null;
         int bestMatches = -1;
 
@@ -314,7 +388,7 @@ public class ExcelParserService {
             Integer userIdx = findColumnIndex(foundHeaders, usernameAliases);
 
             if (regIdx != null && nameIdx != null && userIdx != null) {
-                return new HeaderMatch(r, regIdx, nameIdx, userIdx, foundDisplay);
+                return new HeaderScan(new HeaderMatch(r, regIdx, nameIdx, userIdx, foundDisplay), null);
             }
 
             int matchCount = (regIdx != null ? 1 : 0) + (nameIdx != null ? 1 : 0) + (userIdx != null ? 1 : 0);
@@ -329,36 +403,18 @@ public class ExcelParserService {
                 );
             }
         }
-
-        List<String> missing = new ArrayList<>();
-        if (bestPartial == null || bestPartial.regIdx() < 0) {
-            missing.add("Register Number");
-        }
-        if (bestPartial == null || bestPartial.nameIdx() < 0) {
-            missing.add("Name");
-        }
-        if (bestPartial == null || bestPartial.userIdx() < 0) {
-            missing.add("Username (or " + platform + " ID)");
-        }
-
-        String foundText = (bestPartial == null || bestPartial.foundDisplay().isEmpty())
-                ? "(none)"
-                : String.join(", ", bestPartial.foundDisplay());
-
-        throw new ExcelValidationException(
-                "Sheet \"" + sheet.getSheetName() + "\" is missing required column(s): " + String.join(", ", missing)
-                        + ". Found columns: " + foundText
-                        + ". Expected: Register Number / REG NUMBER, Name, Username / " + platform + " ID."
-        );
+        return new HeaderScan(null, bestPartial);
     }
 
-    private List<String> buildUsernameAliases(String platform) {
+    private List<String> buildUsernameAliases(String platform, boolean includeGenericUsername) {
         String lowerPlatform = platform.toLowerCase(Locale.ROOT);
         List<String> aliases = new ArrayList<>();
         aliases.add(lowerPlatform + " id");
         aliases.add(lowerPlatform + " username");
         aliases.add(lowerPlatform + " handle");
-        aliases.addAll(GENERIC_USERNAME_ALIASES);
+        if (includeGenericUsername) {
+            aliases.addAll(GENERIC_USERNAME_ALIASES);
+        }
         return aliases;
     }
 
@@ -449,5 +505,15 @@ public class ExcelParserService {
             int userIdx,
             List<String> foundDisplay
     ) {
+    }
+
+    public record PlatformSheetSource(
+            Sheet sheet,
+            HeaderMatch header,
+            boolean fromGeneralSheet
+    ) {
+    }
+
+    private record HeaderScan(HeaderMatch exactMatch, HeaderMatch bestPartial) {
     }
 }

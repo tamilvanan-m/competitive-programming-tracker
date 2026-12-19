@@ -2,6 +2,8 @@ package com.cptracker.config;
 
 import org.springframework.boot.context.properties.ConfigurationProperties;
 
+import java.util.List;
+
 /**
  * Holds application limits, temporary storage settings, and platform API pacing settings.
  */
@@ -21,6 +23,11 @@ public class TrackerProperties {
     private String leetcodeApiUrl = "https://leetcode.com/graphql";
     private long leetcodeRequestDelayMs = 1000;
     private int leetcodeContestCacheMinutes = 10;
+    private String codechefBaseUrl = "https://www.codechef.com";
+    private long codechefRequestDelayMs = 2500;
+    private long codechefRequestJitterMs = 500;
+    private List<Long> codechefBlockBackoffMs = List.of(10_000L, 30_000L, 60_000L);
+    private int codechefContestCacheMinutes = 10;
 
     public String getTempDir() {
         return tempDir;
@@ -124,5 +131,45 @@ public class TrackerProperties {
 
     public void setLeetcodeContestCacheMinutes(int leetcodeContestCacheMinutes) {
         this.leetcodeContestCacheMinutes = leetcodeContestCacheMinutes;
+    }
+
+    public String getCodechefBaseUrl() {
+        return codechefBaseUrl;
+    }
+
+    public void setCodechefBaseUrl(String codechefBaseUrl) {
+        this.codechefBaseUrl = codechefBaseUrl;
+    }
+
+    public long getCodechefRequestDelayMs() {
+        return codechefRequestDelayMs;
+    }
+
+    public void setCodechefRequestDelayMs(long codechefRequestDelayMs) {
+        this.codechefRequestDelayMs = codechefRequestDelayMs;
+    }
+
+    public long getCodechefRequestJitterMs() {
+        return codechefRequestJitterMs;
+    }
+
+    public void setCodechefRequestJitterMs(long codechefRequestJitterMs) {
+        this.codechefRequestJitterMs = codechefRequestJitterMs;
+    }
+
+    public List<Long> getCodechefBlockBackoffMs() {
+        return codechefBlockBackoffMs;
+    }
+
+    public void setCodechefBlockBackoffMs(List<Long> codechefBlockBackoffMs) {
+        this.codechefBlockBackoffMs = codechefBlockBackoffMs;
+    }
+
+    public int getCodechefContestCacheMinutes() {
+        return codechefContestCacheMinutes;
+    }
+
+    public void setCodechefContestCacheMinutes(int codechefContestCacheMinutes) {
+        this.codechefContestCacheMinutes = codechefContestCacheMinutes;
     }
 }

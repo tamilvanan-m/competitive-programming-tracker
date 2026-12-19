@@ -1,6 +1,7 @@
 package com.cptracker.service.client;
 
 import com.cptracker.config.TrackerProperties;
+import com.cptracker.model.CellStatus;
 import com.cptracker.model.ContestStudentResult;
 import com.cptracker.model.LeetCodeContest;
 import com.cptracker.model.StudentPlatformStats;
@@ -232,15 +233,15 @@ public class LeetCodeClient {
     ) {
         String username = rawUsername == null ? "" : rawUsername.trim();
         if (username.isEmpty()) {
-            return new ContestCheckOutcome(
-                    ContestStudentResult.error(registerNumber, studentName, "", "Missing LeetCode username"),
-                    false, false, false
+            return errorOutcome(
+                    registerNumber, studentName, "",
+                    CellStatus.INVALID_USER, "Check username in Excel", "Missing LeetCode username"
             );
         }
         if (!VALID_USERNAME.matcher(username).matches()) {
-            return new ContestCheckOutcome(
-                    ContestStudentResult.error(registerNumber, studentName, username, "Invalid LeetCode username format"),
-                    false, false, false
+            return errorOutcome(
+                    registerNumber, studentName, username,
+                    CellStatus.INVALID_USER, "Check username in Excel", "Invalid LeetCode username format"
             );
         }
 
@@ -248,17 +249,26 @@ public class LeetCodeClient {
             JsonNode root = postGraphQlWithRetry(USER_CONTEST_AND_RECENT_QUERY, Map.of("username", username));
             JsonNode data = root.path("data");
             if (data.isMissingNode() || data.isNull()) {
-                return errorOutcome(registerNumber, studentName, username, "Incomplete response from LeetCode");
+                return errorOutcome(
+                        registerNumber, studentName, username,
+                        CellStatus.INCOMPLETE, "Incomplete API response", "Incomplete response from LeetCode"
+                );
             }
 
             JsonNode matchedUser = data.path("matchedUser");
             if (matchedUser.isMissingNode() || matchedUser.isNull()) {
-                return errorOutcome(registerNumber, studentName, username, "Username not found on LeetCode");
+                return errorOutcome(
+                        registerNumber, studentName, username,
+                        CellStatus.INVALID_USER, "Check username in Excel", "Username not found on LeetCode"
+                );
             }
 
             JsonNode history = data.path("userContestRankingHistory");
             if (!history.isArray()) {
-                return errorOutcome(registerNumber, studentName, username, "Contest history unavailable");
+                return errorOutcome(
+                        registerNumber, studentName, username,
+                        CellStatus.INCOMPLETE, "Contest history unavailable", "Contest history unavailable"
+                );
             }
 
             long effectiveStart = contestDetail != null ? contestDetail.startTimeSeconds() : contestStartTimeSeconds;
@@ -278,7 +288,10 @@ public class LeetCodeClient {
                     if (attended) {
                         int solved = entry.path("problemsSolved").asInt(-1);
                         if (solved < 0) {
-                            return errorOutcome(registerNumber, studentName, username, "Incomplete solved count");
+                            return errorOutcome(
+                                    registerNumber, studentName, username,
+                                    CellStatus.INCOMPLETE, "Incomplete contest entry", "Incomplete solved count"
+                            );
                         }
                         return new ContestCheckOutcome(
                                 new ContestStudentResult(
@@ -323,9 +336,20 @@ public class LeetCodeClient {
 
         } catch (InterruptedException ex) {
             Thread.currentThread().interrupt();
-            return errorOutcome(registerNumber, studentName, username, "Fetch interrupted");
+            return errorOutcome(
+                    registerNumber, studentName, username,
+                    CellStatus.TEMP_ERROR, "Temporary failure — use Retry failed only", "Fetch interrupted"
+            );
+        } catch (HttpBlockedException ex) {
+            return errorOutcome(
+                    registerNumber, studentName, username,
+                    CellStatus.BLOCKED, "Rate limit — use Retry failed only", ex.getMessage()
+            );
         } catch (Exception ex) {
-            return errorOutcome(registerNumber, studentName, username, "Failed to fetch from LeetCode");
+            return errorOutcome(
+                    registerNumber, studentName, username,
+                    CellStatus.TEMP_ERROR, "Temporary failure — use Retry failed only", "Failed to fetch from LeetCode"
+            );
         }
     }
 
@@ -339,12 +363,14 @@ public class LeetCodeClient {
     ) {
         if (detail == null || detail.problemSlugs().isEmpty()) {
             return ContestStudentResult.error(
-                    registerNumber, studentName, username, "Contest metadata unavailable for fallback"
+                    registerNumber, studentName, username,
+                    CellStatus.INCOMPLETE, "Contest metadata unavailable", "Contest metadata unavailable for fallback"
             );
         }
         if (!recentSubmissions.isArray() || !recentAcSubmissions.isArray()) {
             return ContestStudentResult.error(
-                    registerNumber, studentName, username, "Incomplete recent submissions from LeetCode"
+                    registerNumber, studentName, username,
+                    CellStatus.INCOMPLETE, "Incomplete submission history", "Incomplete recent submissions from LeetCode"
             );
         }
 
@@ -399,7 +425,7 @@ public class LeetCodeClient {
             }
             return new ContestStudentResult(
                     registerNumber, studentName, username,
-                    "Yes", "Incomplete",
+                    "Yes", "Incomplete", CellStatus.INCOMPLETE, "LeetCode 20-submission limit",
                     "Attended confirmed, recent submission list cut off before contest start"
             );
         }
@@ -414,7 +440,7 @@ public class LeetCodeClient {
 
         return new ContestStudentResult(
                 registerNumber, studentName, username,
-                "Incomplete", "Incomplete",
+                "Incomplete", "Incomplete", CellStatus.INCOMPLETE, "LeetCode 20-submission limit",
                 "Recent 20 submissions do not reach back to contest start"
         );
     }
@@ -429,10 +455,16 @@ public class LeetCodeClient {
     ) {
         String username = rawUsername == null ? "" : rawUsername.trim();
         if (username.isEmpty()) {
-            return StudentPlatformStats.error(registerNumber, studentName, "LeetCode", "", "Missing LeetCode username");
+            return StudentPlatformStats.error(
+                    registerNumber, studentName, "LeetCode", "",
+                    CellStatus.INVALID_USER, "Check username in Excel", "Missing LeetCode username"
+            );
         }
         if (!VALID_USERNAME.matcher(username).matches()) {
-            return StudentPlatformStats.error(registerNumber, studentName, "LeetCode", username, "Invalid LeetCode username format");
+            return StudentPlatformStats.error(
+                    registerNumber, studentName, "LeetCode", username,
+                    CellStatus.INVALID_USER, "Check username in Excel", "Invalid LeetCode username format"
+            );
         }
 
         try {
@@ -440,7 +472,10 @@ public class LeetCodeClient {
             JsonNode data = root.path("data");
             JsonNode matchedUser = data.path("matchedUser");
             if (matchedUser.isMissingNode() || matchedUser.isNull()) {
-                return StudentPlatformStats.error(registerNumber, studentName, "LeetCode", username, "Username not found on LeetCode");
+                return StudentPlatformStats.error(
+                        registerNumber, studentName, "LeetCode", username,
+                        CellStatus.INVALID_USER, "Check username in Excel", "Username not found on LeetCode"
+                );
             }
 
             Integer totalSolved = null;
@@ -454,7 +489,10 @@ public class LeetCodeClient {
                 }
             }
             if (totalSolved == null) {
-                return StudentPlatformStats.error(registerNumber, studentName, "LeetCode", username, "Incomplete solved stats");
+                return StudentPlatformStats.error(
+                        registerNumber, studentName, "LeetCode", username,
+                        CellStatus.INCOMPLETE, "Incomplete solved stats", "Incomplete solved stats"
+                );
             }
 
             JsonNode rankingNode = data.path("userContestRanking");
@@ -482,15 +520,33 @@ public class LeetCodeClient {
             );
         } catch (InterruptedException ex) {
             Thread.currentThread().interrupt();
-            return StudentPlatformStats.error(registerNumber, studentName, "LeetCode", username, "Fetch interrupted");
+            return StudentPlatformStats.error(
+                    registerNumber, studentName, "LeetCode", username,
+                    CellStatus.TEMP_ERROR, "Temporary failure — use Retry failed only", "Fetch interrupted"
+            );
+        } catch (HttpBlockedException ex) {
+            return StudentPlatformStats.error(
+                    registerNumber, studentName, "LeetCode", username,
+                    CellStatus.BLOCKED, "Rate limit — use Retry failed only", ex.getMessage()
+            );
         } catch (Exception ex) {
-            return StudentPlatformStats.error(registerNumber, studentName, "LeetCode", username, "Failed to fetch from LeetCode");
+            return StudentPlatformStats.error(
+                    registerNumber, studentName, "LeetCode", username,
+                    CellStatus.TEMP_ERROR, "Temporary failure — use Retry failed only", "Failed to fetch from LeetCode"
+            );
         }
     }
 
-    private ContestCheckOutcome errorOutcome(String regNo, String name, String username, String note) {
+    private ContestCheckOutcome errorOutcome(
+            String regNo,
+            String name,
+            String username,
+            CellStatus statusType,
+            String hint,
+            String note
+    ) {
         return new ContestCheckOutcome(
-                ContestStudentResult.error(regNo, name, username, note),
+                ContestStudentResult.error(regNo, name, username, statusType, hint, note),
                 false, false, false
         );
     }
@@ -550,46 +606,59 @@ public class LeetCodeClient {
         }
     }
 
+    private final Object requestSerialLock = new Object();
+
     private JsonNode postGraphQlWithRetry(String query, Map<String, Object> variables)
             throws IOException, InterruptedException {
-        String requestBody = objectMapper.writeValueAsString(Map.of(
-                "query", query,
-                "variables", variables
-        ));
+        synchronized (requestSerialLock) {
+            String requestBody = objectMapper.writeValueAsString(Map.of(
+                    "query", query,
+                    "variables", variables
+            ));
 
-        IOException lastIo = null;
-        for (int attempt = 0; attempt <= MAX_RETRIES; attempt++) {
-            respectRateLimit();
-            if (attempt > 0) {
-                Thread.sleep(2_000L * attempt);
-            }
-
-            HttpRequest request = HttpRequest.newBuilder(URI.create(properties.getLeetcodeApiUrl()))
-                    .timeout(Duration.ofSeconds(15))
-                    .header("Content-Type", "application/json")
-                    .header("Accept", "application/json")
-                    .header("Origin", "https://leetcode.com")
-                    .header("Referer", "https://leetcode.com/")
-                    .header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36")
-                    .POST(HttpRequest.BodyPublishers.ofString(requestBody))
-                    .build();
-
-            try {
-                HttpResponse<String> response = httpClient.send(request, HttpResponse.BodyHandlers.ofString());
-                int code = response.statusCode();
-                if (code == 429 || code == 502 || code == 503 || code == 504) {
-                    lastIo = new IOException("Transient HTTP " + code);
-                    continue;
+            IOException lastIo = null;
+            for (int attempt = 0; attempt <= MAX_RETRIES; attempt++) {
+                respectRateLimit();
+                if (attempt > 0) {
+                    Thread.sleep(2_000L * attempt);
                 }
-                if (code >= 400) {
-                    throw new IOException("LeetCode HTTP " + code);
+
+                HttpRequest request = HttpRequest.newBuilder(URI.create(properties.getLeetcodeApiUrl()))
+                        .timeout(Duration.ofSeconds(15))
+                        .header("Content-Type", "application/json")
+                        .header("Accept", "application/json")
+                        .header("Origin", "https://leetcode.com")
+                        .header("Referer", "https://leetcode.com/")
+                        .POST(HttpRequest.BodyPublishers.ofString(requestBody))
+                        .build();
+
+                try {
+                    HttpResponse<String> response = httpClient.send(request, HttpResponse.BodyHandlers.ofString());
+                    int code = response.statusCode();
+                    if (code == 403 || code == 429) {
+                        lastIo = new HttpBlockedException("LeetCode blocked request (HTTP " + code + ")");
+                        continue;
+                    }
+                    if (code == 502 || code == 503 || code == 504) {
+                        lastIo = new IOException("Transient HTTP " + code);
+                        continue;
+                    }
+                    if (code >= 400) {
+                        throw new IOException("LeetCode HTTP " + code);
+                    }
+                    return objectMapper.readTree(response.body());
+                } catch (IOException ex) {
+                    lastIo = ex;
                 }
-                return objectMapper.readTree(response.body());
-            } catch (IOException ex) {
-                lastIo = ex;
             }
+            throw lastIo != null ? lastIo : new IOException("LeetCode request failed");
         }
-        throw lastIo != null ? lastIo : new IOException("LeetCode request failed");
+    }
+
+    private static final class HttpBlockedException extends IOException {
+        private HttpBlockedException(String message) {
+            super(message);
+        }
     }
 
     private void respectRateLimit() throws InterruptedException {

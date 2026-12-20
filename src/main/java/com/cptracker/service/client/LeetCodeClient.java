@@ -2,6 +2,7 @@ package com.cptracker.service.client;
 
 import com.cptracker.config.TrackerProperties;
 import com.cptracker.model.CellStatus;
+import com.cptracker.model.ContestSelection;
 import com.cptracker.model.ContestStudentResult;
 import com.cptracker.model.LeetCodeContest;
 import com.cptracker.model.StudentPlatformStats;
@@ -22,6 +23,7 @@ import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -218,6 +220,213 @@ public class LeetCodeClient {
             String rawUsername
     ) {
         return fetchContestCheck(null, contestTitle, contestStartTimeSeconds, registerNumber, studentName, rawUsername).result();
+    }
+
+    /**
+     * Fetches one student's contest history and recent submissions once, evaluating all selected contests.
+     */
+    public Map<String, ContestCheckOutcome> fetchContestsForStudent(
+            Map<String, ContestDetail> detailsByKey,
+            List<ContestSelection> contests,
+            String registerNumber,
+            String studentName,
+            String rawUsername
+    ) {
+        Map<String, ContestCheckOutcome> out = new LinkedHashMap<>();
+        if (contests == null || contests.isEmpty()) {
+            return out;
+        }
+
+        String username = rawUsername == null ? "" : rawUsername.trim();
+        if (username.isEmpty()) {
+            ContestCheckOutcome err = errorOutcome(
+                    registerNumber, studentName, "",
+                    CellStatus.INVALID_USER, "Check username in Excel", "Missing LeetCode username"
+            );
+            for (ContestSelection c : contests) {
+                out.put(c.contestKey(), err);
+            }
+            return out;
+        }
+        if (!VALID_USERNAME.matcher(username).matches()) {
+            ContestCheckOutcome err = errorOutcome(
+                    registerNumber, studentName, username,
+                    CellStatus.INVALID_USER, "Check username in Excel", "Invalid LeetCode username format"
+            );
+            for (ContestSelection c : contests) {
+                out.put(c.contestKey(), err);
+            }
+            return out;
+        }
+
+        try {
+            JsonNode root = postGraphQlWithRetry(USER_CONTEST_AND_RECENT_QUERY, Map.of("username", username));
+            JsonNode data = root.path("data");
+            if (data.isMissingNode() || data.isNull()) {
+                ContestCheckOutcome err = errorOutcome(
+                        registerNumber, studentName, username,
+                        CellStatus.INCOMPLETE, "Incomplete API response", "Incomplete response from LeetCode"
+                );
+                for (ContestSelection c : contests) {
+                    out.put(c.contestKey(), err);
+                }
+                return out;
+            }
+
+            JsonNode matchedUser = data.path("matchedUser");
+            if (matchedUser.isMissingNode() || matchedUser.isNull()) {
+                ContestCheckOutcome err = errorOutcome(
+                        registerNumber, studentName, username,
+                        CellStatus.INVALID_USER, "Check username in Excel", "Username not found on LeetCode"
+                );
+                for (ContestSelection c : contests) {
+                    out.put(c.contestKey(), err);
+                }
+                return out;
+            }
+
+            JsonNode history = data.path("userContestRankingHistory");
+            if (!history.isArray()) {
+                ContestCheckOutcome err = errorOutcome(
+                        registerNumber, studentName, username,
+                        CellStatus.INCOMPLETE, "Contest history unavailable", "Contest history unavailable"
+                );
+                for (ContestSelection c : contests) {
+                    out.put(c.contestKey(), err);
+                }
+                return out;
+            }
+
+            JsonNode recentSubmissions = data.path("recentSubmissionList");
+            JsonNode recentAcSubmissions = data.path("recentAcSubmissionList");
+            long nowEpoch = Instant.now().getEpochSecond();
+
+            for (ContestSelection c : contests) {
+                ContestDetail detail = detailsByKey != null ? detailsByKey.get(c.contestKey()) : null;
+                ContestCheckOutcome outcome = evaluateContestFromUserPayload(
+                        detail, c.displayTitle(), c.startTimeSeconds(), c.endTimeSeconds(), nowEpoch,
+                        registerNumber, studentName, username, history, recentSubmissions, recentAcSubmissions
+                );
+                out.put(c.contestKey(), outcome);
+            }
+            return out;
+        } catch (InterruptedException ex) {
+            Thread.currentThread().interrupt();
+            ContestCheckOutcome err = errorOutcome(
+                    registerNumber, studentName, username,
+                    CellStatus.TEMP_ERROR, "Temporary failure — use Retry failed only", "Fetch interrupted"
+            );
+            for (ContestSelection c : contests) {
+                out.put(c.contestKey(), err);
+            }
+            return out;
+        } catch (HttpBlockedException ex) {
+            ContestCheckOutcome err = errorOutcome(
+                    registerNumber, studentName, username,
+                    CellStatus.BLOCKED, "Rate limit — use Retry failed only", ex.getMessage()
+            );
+            for (ContestSelection c : contests) {
+                out.put(c.contestKey(), err);
+            }
+            return out;
+        } catch (Exception ex) {
+            ContestCheckOutcome err = errorOutcome(
+                    registerNumber, studentName, username,
+                    CellStatus.TEMP_ERROR, "Temporary failure — use Retry failed only", "Failed to fetch from LeetCode"
+            );
+            for (ContestSelection c : contests) {
+                out.put(c.contestKey(), err);
+            }
+            return out;
+        }
+    }
+
+    private ContestCheckOutcome evaluateContestFromUserPayload(
+            ContestDetail contestDetail,
+            String contestTitle,
+            long contestStartTimeSeconds,
+            long contestEndTimeSeconds,
+            long nowEpoch,
+            String registerNumber,
+            String studentName,
+            String username,
+            JsonNode history,
+            JsonNode recentSubmissions,
+            JsonNode recentAcSubmissions
+    ) {
+        long effectiveStart = contestDetail != null ? contestDetail.startTimeSeconds() : contestStartTimeSeconds;
+        long effectiveEnd = contestDetail != null ? contestDetail.endTimeSeconds() : contestEndTimeSeconds;
+        String targetTitle = normalizeTitle(contestTitle);
+        boolean hasLaterHistory = false;
+
+        for (JsonNode entry : history) {
+            JsonNode contest = entry.path("contest");
+            String entryTitle = normalizeTitle(contest.path("title").asText(""));
+            long entryStart = contest.path("startTime").asLong(-1);
+
+            boolean matchesTitle = !targetTitle.isEmpty() && targetTitle.equals(entryTitle);
+            boolean matchesStart = effectiveStart > 0 && entryStart == effectiveStart;
+
+            if (matchesTitle || matchesStart) {
+                boolean attended = entry.path("attended").asBoolean(false);
+                if (attended) {
+                    int solved = entry.path("problemsSolved").asInt(-1);
+                    if (solved < 0) {
+                        return errorOutcome(
+                                registerNumber, studentName, username,
+                                CellStatus.INCOMPLETE, "Incomplete contest entry", "Incomplete solved count"
+                        );
+                    }
+                    return new ContestCheckOutcome(
+                            new ContestStudentResult(
+                                    registerNumber, studentName, username,
+                                    "Yes", String.valueOf(solved), "Verified from LeetCode contest history"
+                            ),
+                            true, true, false
+                    );
+                }
+                return new ContestCheckOutcome(
+                        new ContestStudentResult(
+                                registerNumber, studentName, username,
+                                "No", "NA", "Verified from LeetCode contest history"
+                        ),
+                        true, true, false
+                );
+            }
+
+            if (effectiveStart > 0 && entryStart > effectiveStart) {
+                hasLaterHistory = true;
+            }
+        }
+
+        if (hasLaterHistory) {
+            return new ContestCheckOutcome(
+                    new ContestStudentResult(
+                            registerNumber, studentName, username,
+                            "No", "NA", "Did not attend contest"
+                    ),
+                    false, true, false
+            );
+        }
+
+        // Only run recent-submission fallback after the contest has ended.
+        if (effectiveEnd > 0 && nowEpoch < effectiveEnd) {
+            return new ContestCheckOutcome(
+                    new ContestStudentResult(
+                            registerNumber, studentName, username,
+                            "Incomplete", "Incomplete", CellStatus.INCOMPLETE,
+                            "Contest not ended yet",
+                            "Fallback runs only after the contest ends"
+                    ),
+                    false, false, false
+            );
+        }
+
+        ContestStudentResult fallbackResult = evaluateRecentFallback(
+                contestDetail, registerNumber, studentName, username,
+                recentSubmissions, recentAcSubmissions
+        );
+        return new ContestCheckOutcome(fallbackResult, false, false, true);
     }
 
     /**

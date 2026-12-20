@@ -395,8 +395,8 @@ class TrackerPhase6LeetCodeTests {
         try (XSSFWorkbook wb = new XSSFWorkbook(new ByteArrayInputStream(downloaded))) {
             Sheet sheet = wb.getSheet("LeetCode");
             DataFormatter fmt = new DataFormatter();
-            assertEquals("2026-11-01 Weekly Contest 526 - Attended", fmt.formatCellValue(sheet.getRow(0).getCell(3)));
-            assertEquals("2026-11-01 Weekly Contest 526 - Solved", fmt.formatCellValue(sheet.getRow(0).getCell(4)));
+            assertEquals("01-11-2026 Weekly Contest 526 - Attended", fmt.formatCellValue(sheet.getRow(0).getCell(3)));
+            assertEquals("01-11-2026 Weekly Contest 526 - Solved", fmt.formatCellValue(sheet.getRow(0).getCell(4)));
 
             assertEquals("Yes", fmt.formatCellValue(sheet.getRow(1).getCell(3)));
             assertEquals("3", fmt.formatCellValue(sheet.getRow(1).getCell(4)));
@@ -460,8 +460,8 @@ class TrackerPhase6LeetCodeTests {
             assertEquals("Yes", fmt.formatCellValue(sheet.getRow(1).getCell(3)));
 
             // Cols 5 & 6 written with clean headers (no Provisional suffix)
-            assertEquals("2026-12-13 Weekly Contest 532 - Attended", fmt.formatCellValue(sheet.getRow(0).getCell(5)));
-            assertEquals("2026-12-13 Weekly Contest 532 - Solved", fmt.formatCellValue(sheet.getRow(0).getCell(6)));
+            assertEquals("13-12-2026 Weekly Contest 532 - Attended", fmt.formatCellValue(sheet.getRow(0).getCell(5)));
+            assertEquals("13-12-2026 Weekly Contest 532 - Solved", fmt.formatCellValue(sheet.getRow(0).getCell(6)));
 
             assertEquals("Yes", fmt.formatCellValue(sheet.getRow(1).getCell(5)));
             assertEquals("2", fmt.formatCellValue(sheet.getRow(1).getCell(6)));

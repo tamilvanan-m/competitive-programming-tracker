@@ -58,6 +58,27 @@ export async function fetchJson(url) {
   return data;
 }
 
+export async function checkDownloadDuplicates(jobId, taskId) {
+  const res = await fetch(
+    `/api/jobs/${encodeURIComponent(jobId)}/download/${encodeURIComponent(taskId)}/duplicates`
+  );
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    throw new Error(data.error || "Failed to check existing Excel headers.");
+  }
+  return data.duplicates || [];
+}
+
+export async function checkDownloadAllDuplicates(jobId, taskIds) {
+  const qs = taskIds.map((id) => `taskIds=${encodeURIComponent(id)}`).join("&");
+  const res = await fetch(`/api/jobs/${encodeURIComponent(jobId)}/download-all/duplicates?${qs}`);
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    throw new Error(data.error || "Failed to check existing Excel headers.");
+  }
+  return data.duplicates || [];
+}
+
 export async function downloadBlob(url, fallbackName) {
   const res = await fetch(url);
   if (!res.ok) {
@@ -68,6 +89,12 @@ export async function downloadBlob(url, fallbackName) {
   const disposition = res.headers.get("Content-Disposition") || "";
   const match = disposition.match(/filename="([^"]+)"/);
   const downloadName = match ? match[1] : fallbackName;
+  const skippedHeader = res.headers.get("X-Skipped-Contests") || "";
+  const skippedContests = skippedHeader
+    ? skippedHeader.split(" | ").map((s) => s.trim()).filter(Boolean)
+    : [];
+  const jobDeletedHeader = res.headers.get("X-Job-Deleted");
+  const jobDeleted = jobDeletedHeader === null ? true : jobDeletedHeader !== "false";
 
   const blobUrl = URL.createObjectURL(blob);
   const link = document.createElement("a");
@@ -77,5 +104,5 @@ export async function downloadBlob(url, fallbackName) {
   link.click();
   link.remove();
   URL.revokeObjectURL(blobUrl);
-  return downloadName;
+  return { downloadName, skippedContests, jobDeleted };
 }

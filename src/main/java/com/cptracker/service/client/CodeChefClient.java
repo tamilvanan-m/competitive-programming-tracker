@@ -3,6 +3,7 @@ package com.cptracker.service.client;
 import com.cptracker.config.TrackerProperties;
 import com.cptracker.model.CellStatus;
 import com.cptracker.model.CodeChefContest;
+import com.cptracker.model.ContestSelection;
 import com.cptracker.model.ContestStudentResult;
 import com.cptracker.model.StudentPlatformStats;
 import com.fasterxml.jackson.databind.JsonNode;
@@ -117,6 +118,117 @@ public class CodeChefClient {
             String rawHandle
     ) {
         return fetchContestResult(contestCode, contestName, registerNumber, studentName, rawHandle, null);
+    }
+
+    /**
+     * Fetches one student's CodeChef profile once (via per-run cache) and evaluates every selected contest.
+     */
+    public Map<String, ContestStudentResult> fetchContestsForStudent(
+            List<ContestSelection> contests,
+            String registerNumber,
+            String studentName,
+            String rawHandle,
+            Map<String, ProfileFetchResult> runProfileCache
+    ) {
+        Map<String, ContestStudentResult> out = new LinkedHashMap<>();
+        if (contests == null || contests.isEmpty()) {
+            return out;
+        }
+
+        String handle = rawHandle == null ? "" : rawHandle.trim();
+        if (handle.isEmpty()) {
+            for (ContestSelection c : contests) {
+                out.put(c.contestKey(), ContestStudentResult.error(
+                        registerNumber, studentName, "",
+                        CellStatus.INVALID_USER, "Check username in Excel", "Missing CodeChef username"
+                ));
+            }
+            return out;
+        }
+        if (!VALID_HANDLE.matcher(handle).matches()) {
+            for (ContestSelection c : contests) {
+                out.put(c.contestKey(), ContestStudentResult.error(
+                        registerNumber, studentName, handle,
+                        CellStatus.INVALID_USER, "Check username in Excel", "Invalid CodeChef username format"
+                ));
+            }
+            return out;
+        }
+
+        try {
+            ProfileFetchResult page = fetchProfileHtml(handle, runProfileCache);
+            if (!page.found()) {
+                for (ContestSelection c : contests) {
+                    out.put(c.contestKey(), ContestStudentResult.error(
+                            registerNumber, studentName, handle,
+                            page.statusType(), hintFor(page.statusType()), page.errorReason()
+                    ));
+                }
+                return out;
+            }
+
+            ParsedProfile profile = parseProfileHtml(page.html());
+            if (!profile.validProfile()) {
+                for (ContestSelection c : contests) {
+                    out.put(c.contestKey(), ContestStudentResult.error(
+                            registerNumber, studentName, handle,
+                            CellStatus.INCOMPLETE, "Incomplete profile data", "Incomplete profile data from CodeChef"
+                    ));
+                }
+                return out;
+            }
+
+            long nowEpoch = Instant.now().getEpochSecond();
+            for (ContestSelection c : contests) {
+                String code = c.contestCode() != null ? c.contestCode() : "";
+                String name = c.displayTitle();
+                boolean inRatingHistory = matchesContestInRatings(profile.ratingEntries(), code, name);
+                Integer solvedCount = findSolvedCountForContest(profile.solvedByContest(), name);
+
+                if (solvedCount != null) {
+                    out.put(c.contestKey(), new ContestStudentResult(
+                            registerNumber, studentName, handle,
+                            "Yes", String.valueOf(solvedCount),
+                            inRatingHistory ? "From CodeChef profile" : "From CodeChef solved history"
+                    ));
+                } else if (inRatingHistory) {
+                    out.put(c.contestKey(), new ContestStudentResult(
+                            registerNumber, studentName, handle,
+                            "Yes", "0", "Attended rated contest (0 solved)"
+                    ));
+                } else if (c.endTimeSeconds() > 0 && nowEpoch < c.endTimeSeconds() + 86_400L) {
+                    out.put(c.contestKey(), new ContestStudentResult(
+                            registerNumber, studentName, handle,
+                            "Pending", "Pending", CellStatus.INCOMPLETE,
+                            "Results pending (within 24h)",
+                            "Contest ended less than 24h ago — check again later"
+                    ));
+                } else {
+                    out.put(c.contestKey(), new ContestStudentResult(
+                            registerNumber, studentName, handle,
+                            "No", "NA", "Did not participate in contest"
+                    ));
+                }
+            }
+            return out;
+        } catch (InterruptedException ex) {
+            Thread.currentThread().interrupt();
+            for (ContestSelection c : contests) {
+                out.put(c.contestKey(), ContestStudentResult.error(
+                        registerNumber, studentName, handle,
+                        CellStatus.TEMP_ERROR, hintFor(CellStatus.TEMP_ERROR), "Fetch interrupted"
+                ));
+            }
+            return out;
+        } catch (Exception ex) {
+            for (ContestSelection c : contests) {
+                out.put(c.contestKey(), ContestStudentResult.error(
+                        registerNumber, studentName, handle,
+                        CellStatus.TEMP_ERROR, hintFor(CellStatus.TEMP_ERROR), "Failed to fetch from CodeChef"
+                ));
+            }
+            return out;
+        }
     }
 
     /**

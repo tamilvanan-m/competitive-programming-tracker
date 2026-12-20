@@ -1,5 +1,6 @@
 package com.cptracker.service;
 
+import com.cptracker.model.ContestSelection;
 import com.cptracker.model.ContestStudentResult;
 import com.cptracker.model.FetchTaskStatus;
 import com.cptracker.model.RankingResult;
@@ -9,7 +10,11 @@ import org.apache.poi.ss.usermodel.BorderStyle;
 import org.apache.poi.ss.usermodel.Cell;
 import org.apache.poi.ss.usermodel.CellStyle;
 import org.apache.poi.ss.usermodel.CellType;
+import org.apache.poi.ss.usermodel.ClientAnchor;
+import org.apache.poi.ss.usermodel.Comment;
+import org.apache.poi.ss.usermodel.CreationHelper;
 import org.apache.poi.ss.usermodel.DataFormatter;
+import org.apache.poi.ss.usermodel.Drawing;
 import org.apache.poi.ss.usermodel.FillPatternType;
 import org.apache.poi.ss.usermodel.Font;
 import org.apache.poi.ss.usermodel.HorizontalAlignment;
@@ -31,8 +36,11 @@ import java.nio.file.Path;
 import java.time.LocalDate;
 import java.time.format.DateTimeFormatter;
 import java.time.format.DateTimeParseException;
+import java.util.ArrayList;
+import java.util.Comparator;
 import java.util.HashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 
 /**
@@ -43,7 +51,9 @@ public class ExcelWriterService {
 
     private static final String DEFAULT_FONT_NAME = "Bookman Old Style";
     private static final short DEFAULT_FONT_SIZE = 11;
+    private static final int MAX_HEADER_LENGTH = 60;
     private static final DateTimeFormatter DOT_DATE_FORMAT = DateTimeFormatter.ofPattern("dd.MM.yyyy");
+    private static final DateTimeFormatter DD_MM_YYYY_FORMAT = DateTimeFormatter.ofPattern("dd-MM-yyyy");
 
     private final ExcelParserService excelParserService;
 
@@ -52,71 +62,240 @@ public class ExcelWriterService {
     }
 
     /**
-     * Writes Contest (2 columns) or Date/Date Range (1 column) results into the first empty column(s).
+     * Metadata describing a contest whose header already exists on the target sheet.
+     */
+    public record DuplicateHeaderInfo(
+            String platform,
+            String contestKey,
+            String contestTitle,
+            String attendedHeader,
+            String solvedHeader,
+            int existingColIndex
+    ) {
+    }
+
+    /**
+     * Workbook bytes together with contest names skipped because matching headers already existed.
+     */
+    public record WriteOutcome(byte[] bytes, List<String> skippedContests) {
+    }
+
+    /**
+     * Detects contest headers in this task that already exist on the platform sheet.
+     */
+    public List<DuplicateHeaderInfo> findDuplicateContests(
+            Path inputFile,
+            String platform,
+            FetchTaskStatus task
+    ) throws IOException {
+        return findDuplicateContestsAcrossTasks(inputFile, List.of(new PlatformTaskPair(platform, task)));
+    }
+
+    /**
+     * Detects duplicate contest headers across one or more platform tasks against the same workbook.
+     */
+    public List<DuplicateHeaderInfo> findDuplicateContestsAcrossTasks(
+            Path inputFile,
+            List<PlatformTaskPair> pairs
+    ) throws IOException {
+        List<DuplicateHeaderInfo> duplicates = new ArrayList<>();
+        try (InputStream is = Files.newInputStream(inputFile);
+             XSSFWorkbook workbook = new XSSFWorkbook(is)) {
+            DataFormatter formatter = new DataFormatter();
+            for (PlatformTaskPair pair : pairs) {
+                FetchTaskStatus task = pair.task();
+                if (!"CONTEST".equalsIgnoreCase(task.featureType())) {
+                    continue;
+                }
+                List<ContestSelection> contests = resolveOrderedContests(pair.platform(), task);
+                if (contests.isEmpty()) {
+                    continue;
+                }
+                ExcelParserService.PlatformSheetSource source = excelParserService.resolvePlatformSource(
+                        workbook, pair.platform(), formatter
+                );
+                if (source.fromGeneralSheet()) {
+                    continue;
+                }
+                Sheet sheet = source.sheet();
+                int headerRowIdx = source.header().rowIndex();
+                for (ContestSelection contest : contests) {
+                    ContestHeaderSpec spec = formatContestHeaders(contest.contestDate(), contest.displayTitle());
+                    int existingCol = findExistingContestColumn(sheet, headerRowIdx, spec, formatter);
+                    if (existingCol >= 0) {
+                        duplicates.add(new DuplicateHeaderInfo(
+                                pair.platform(),
+                                contest.contestKey(),
+                                contest.displayTitle(),
+                                spec.fullAttended(),
+                                spec.fullSolved(),
+                                existingCol
+                        ));
+                    }
+                }
+            }
+        }
+        return duplicates;
+    }
+
+    public record PlatformTaskPair(String platform, FetchTaskStatus task) {
+    }
+
+    /**
+     * Writes Contest (2 columns per contest) or Date/Date Range (1 column) results into the first empty column(s).
+     * Duplicate contest headers are skipped by default.
      */
     public byte[] writeResults(Path inputFile, String platform, FetchTaskStatus task) throws IOException {
-        boolean isContest = "CONTEST".equalsIgnoreCase(task.featureType());
-        int colsNeeded = isContest ? 2 : 1;
+        return writeResultsWithReport(inputFile, platform, task, "skip").bytes();
+    }
+
+    /**
+     * Writes results for one platform task and handles duplicate contest headers ("skip" or "overwrite").
+     */
+    public WriteOutcome writeResultsWithReport(
+            Path inputFile,
+            String platform,
+            FetchTaskStatus task,
+            String duplicateAction
+    ) throws IOException {
+        return writeMultipleTasksWithReport(inputFile, List.of(new PlatformTaskPair(platform, task)), duplicateAction);
+    }
+
+    /**
+     * Writes one or more platform tasks into their respective sheets in a single workbook.
+     */
+    public WriteOutcome writeMultipleTasksWithReport(
+            Path inputFile,
+            List<PlatformTaskPair> pairs,
+            String duplicateAction
+    ) throws IOException {
+        boolean overwriteDuplicates = "overwrite".equalsIgnoreCase(duplicateAction);
+        List<String> skippedContests = new ArrayList<>();
 
         try (InputStream is = Files.newInputStream(inputFile);
              XSSFWorkbook workbook = new XSSFWorkbook(is);
              ByteArrayOutputStream out = new ByteArrayOutputStream()) {
 
             DataFormatter formatter = new DataFormatter();
-            ExcelParserService.PlatformSheetSource source = excelParserService.resolvePlatformSource(
-                    workbook, platform, formatter
-            );
-
-            Sheet sheet;
-            ExcelParserService.HeaderMatch header;
-            if (source.fromGeneralSheet()) {
-                sheet = createPlatformSheetFromGeneral(workbook, platform, source, formatter);
-                header = new ExcelParserService.HeaderMatch(
-                        0, 0, 1, 2, List.of("Register Number", "Name", platform + " ID")
+            for (PlatformTaskPair pair : pairs) {
+                writeSingleTaskIntoWorkbook(
+                        workbook, pair.platform(), pair.task(), formatter, overwriteDuplicates, skippedContests
                 );
-            } else {
-                sheet = source.sheet();
-                header = source.header();
             }
+            workbook.write(out);
+            return new WriteOutcome(out.toByteArray(), List.copyOf(skippedContests));
+        }
+    }
 
-            FontSpec dataFontSpec = detectFontSpec(workbook, sheet, header.rowIndex() + 1, header.userIdx());
-            FontSpec headerFontSpec = detectFontSpec(workbook, sheet, header.rowIndex(), header.userIdx());
+    private void writeSingleTaskIntoWorkbook(
+            XSSFWorkbook workbook,
+            String platform,
+            FetchTaskStatus task,
+            DataFormatter formatter,
+            boolean overwriteDuplicates,
+            List<String> skippedContests
+    ) {
+        boolean isContest = "CONTEST".equalsIgnoreCase(task.featureType());
+        ExcelParserService.PlatformSheetSource source = excelParserService.resolvePlatformSource(
+                workbook, platform, formatter
+        );
 
-            int startCol = findFirstEmptyColumns(sheet, colsNeeded, formatter);
+        Sheet sheet;
+        ExcelParserService.HeaderMatch header;
+        if (source.fromGeneralSheet()) {
+            sheet = createPlatformSheetFromGeneral(workbook, platform, source, formatter);
+            header = new ExcelParserService.HeaderMatch(
+                    0, 0, 1, 2, List.of("Register Number", "Name", platform + " ID")
+            );
+        } else {
+            sheet = source.sheet();
+            header = source.header();
+        }
 
-            if (isContest) {
+        FontSpec dataFontSpec = detectFontSpec(workbook, sheet, header.rowIndex() + 1, header.userIdx());
+        FontSpec headerFontSpec = detectFontSpec(workbook, sheet, header.rowIndex(), header.userIdx());
+
+        CellStyle yesStyle = createDataCellStyle(workbook, dataFontSpec, false, new byte[]{(byte) 183, (byte) 225, (byte) 205});
+        CellStyle noStyle = createDataCellStyle(workbook, dataFontSpec, false, new byte[]{(byte) 244, (byte) 204, (byte) 204});
+        CellStyle plainDataStyle = createDataCellStyle(workbook, dataFontSpec, false, null);
+        CellStyle incompleteStyle = createDataCellStyle(workbook, dataFontSpec, true, new byte[]{(byte) 254, (byte) 243, (byte) 199});
+        CellStyle errorStyle = createDataCellStyle(workbook, dataFontSpec, true, new byte[]{(byte) 254, (byte) 226, (byte) 226});
+
+        int firstDataRow = header.rowIndex() + 1;
+        int lastRow = sheet.getLastRowNum();
+
+        if (isContest) {
+            CellStyle headerStyle = createHeaderCellStyle(workbook, headerFontSpec);
+            List<ContestSelection> contests = resolveOrderedContests(platform, task);
+            Drawing<?> drawing = null;
+            CreationHelper creationHelper = workbook.getCreationHelper();
+
+            for (ContestSelection contest : contests) {
+                ContestHeaderSpec spec = formatContestHeaders(contest.contestDate(), contest.displayTitle());
+                int existingCol = source.fromGeneralSheet()
+                        ? -1
+                        : findExistingContestColumn(sheet, header.rowIndex(), spec, formatter);
+
+                int startCol;
+                if (existingCol >= 0) {
+                    if (!overwriteDuplicates) {
+                        skippedContests.add(platform + ": " + spec.fullLabel());
+                        continue;
+                    }
+                    startCol = existingCol;
+                } else {
+                    startCol = findFirstEmptyColumns(sheet, 2, formatter);
+                }
+
+                if (spec.truncated() && drawing == null) {
+                    drawing = sheet.createDrawingPatriarch();
+                }
                 writeContestHeaders(
                         workbook, sheet, header.rowIndex(), startCol,
-                        task.contestDate(), task.contestName(), headerFontSpec
+                        spec, headerStyle, drawing, creationHelper
                 );
-            } else {
-                writeDateRangeHeader(workbook, sheet, header.rowIndex(), startCol, task, headerFontSpec);
+
+                List<ContestStudentResult> contestResults = resolveContestResults(task, contest.contestKey());
+                Map<String, ContestStudentResult> byRegNo = indexResultsByRegNo(contestResults);
+
+                for (int r = firstDataRow; r <= lastRow; r++) {
+                    Row row = sheet.getRow(r);
+                    if (row == null) {
+                        continue;
+                    }
+                    String regNo = excelParserService.readCell(row, header.regIdx(), formatter);
+                    String name = excelParserService.readCell(row, header.nameIdx(), formatter);
+                    String username = excelParserService.readCell(row, header.userIdx(), formatter);
+                    if (regNo.isEmpty() && name.isEmpty() && username.isEmpty()) {
+                        continue;
+                    }
+                    if (regNo.isEmpty() && excelParserService.isSummaryFooterRow(username)) {
+                        break;
+                    }
+                    if (regNo.isEmpty()) {
+                        continue;
+                    }
+                    ContestStudentResult result = byRegNo.get(excelParserService.normalizeKey(regNo));
+                    writeContestRowCells(row, startCol, result, yesStyle, noStyle, plainDataStyle, incompleteStyle, errorStyle);
+                }
+
+                int colWidthChars = Math.min(36, Math.max(18, spec.attended().length() + 2));
+                sheet.setColumnWidth(startCol, colWidthChars * 256);
+                sheet.setColumnWidth(startCol + 1, Math.min(36, Math.max(18, spec.solved().length() + 2)) * 256);
             }
-
-            Map<String, ContestStudentResult> byRegNo = new HashMap<>();
-            for (ContestStudentResult res : task.results()) {
-                byRegNo.put(excelParserService.normalizeKey(res.registerNumber()), res);
-            }
-
-            CellStyle yesStyle = createDataCellStyle(workbook, dataFontSpec, false, new byte[]{(byte) 183, (byte) 225, (byte) 205});
-            CellStyle noStyle = createDataCellStyle(workbook, dataFontSpec, false, new byte[]{(byte) 244, (byte) 204, (byte) 204});
-            CellStyle plainDataStyle = createDataCellStyle(workbook, dataFontSpec, false, null);
-            CellStyle incompleteStyle = createDataCellStyle(workbook, dataFontSpec, true, new byte[]{(byte) 254, (byte) 243, (byte) 199});
-            CellStyle errorStyle = createDataCellStyle(workbook, dataFontSpec, true, new byte[]{(byte) 254, (byte) 226, (byte) 226});
-
-            int firstDataRow = header.rowIndex() + 1;
-            int lastRow = sheet.getLastRowNum();
+        } else {
+            int startCol = findFirstEmptyColumns(sheet, 1, formatter);
+            writeDateRangeHeader(workbook, sheet, header.rowIndex(), startCol, task, headerFontSpec);
+            Map<String, ContestStudentResult> byRegNo = indexResultsByRegNo(task.results());
 
             for (int r = firstDataRow; r <= lastRow; r++) {
                 Row row = sheet.getRow(r);
                 if (row == null) {
                     continue;
                 }
-
                 String regNo = excelParserService.readCell(row, header.regIdx(), formatter);
                 String name = excelParserService.readCell(row, header.nameIdx(), formatter);
                 String username = excelParserService.readCell(row, header.userIdx(), formatter);
-
                 if (regNo.isEmpty() && name.isEmpty() && username.isEmpty()) {
                     continue;
                 }
@@ -126,23 +305,50 @@ public class ExcelWriterService {
                 if (regNo.isEmpty()) {
                     continue;
                 }
-
                 ContestStudentResult result = byRegNo.get(excelParserService.normalizeKey(regNo));
-                if (isContest) {
-                    writeContestRowCells(row, startCol, result, yesStyle, noStyle, plainDataStyle, incompleteStyle, errorStyle);
-                } else {
-                    writeSolvedCell(getOrCreateCell(row, startCol), result, plainDataStyle, incompleteStyle, errorStyle);
-                }
+                writeSolvedCell(getOrCreateCell(row, startCol), result, plainDataStyle, incompleteStyle, errorStyle);
             }
-
-            sheet.setColumnWidth(startCol, (isContest ? 18 : 24) * 256);
-            if (isContest) {
-                sheet.setColumnWidth(startCol + 1, 18 * 256);
-            }
-
-            workbook.write(out);
-            return out.toByteArray();
+            sheet.setColumnWidth(startCol, 24 * 256);
         }
+    }
+
+    private List<ContestSelection> resolveOrderedContests(String platform, FetchTaskStatus task) {
+        if (task.contests() != null && !task.contests().isEmpty()) {
+            List<ContestSelection> copy = new ArrayList<>(task.contests());
+            copy.sort(Comparator.comparingLong(ContestSelection::startTimeSeconds)
+                    .thenComparing(c -> c.contestDate() != null ? c.contestDate() : "")
+                    .thenComparing(ContestSelection::displayTitle, String.CASE_INSENSITIVE_ORDER));
+            return copy;
+        }
+        String fallbackCode = task.contestId() > 0 ? String.valueOf(task.contestId()) : "";
+        String fallbackName = task.contestName() != null && !task.contestName().isBlank()
+                ? task.contestName().trim()
+                : "Contest";
+        return List.of(new ContestSelection(
+                platform, fallbackCode, fallbackName, task.contestDate() != null ? task.contestDate() : "",
+                0L, 0L, "", ""
+        ));
+    }
+
+    private List<ContestStudentResult> resolveContestResults(FetchTaskStatus task, String contestKey) {
+        if (task.resultsByContest() != null && !task.resultsByContest().isEmpty()) {
+            List<ContestStudentResult> keyed = task.resultsByContest().get(contestKey);
+            if (keyed != null) {
+                return keyed;
+            }
+            if (task.contests() != null && task.contests().size() == 1) {
+                return task.resultsByContest().values().iterator().next();
+            }
+        }
+        return task.results() != null ? task.results() : List.of();
+    }
+
+    private Map<String, ContestStudentResult> indexResultsByRegNo(List<ContestStudentResult> results) {
+        Map<String, ContestStudentResult> byRegNo = new HashMap<>();
+        for (ContestStudentResult res : results) {
+            byRegNo.put(excelParserService.normalizeKey(res.registerNumber()), res);
+        }
+        return byRegNo;
     }
 
     /**
@@ -413,7 +619,8 @@ public class ExcelWriterService {
             attendedCell.setCellStyle(yesStyle);
         } else if ("No".equalsIgnoreCase(result.attended())) {
             attendedCell.setCellStyle(noStyle);
-        } else if ("Incomplete".equalsIgnoreCase(result.attended())) {
+        } else if ("Incomplete".equalsIgnoreCase(result.attended())
+                || "Pending".equalsIgnoreCase(result.attended())) {
             attendedCell.setCellStyle(incompleteStyle);
         } else {
             attendedCell.setCellStyle(errorStyle);
@@ -444,6 +651,9 @@ public class ExcelWriterService {
             cell.setCellStyle(plainDataStyle);
         } else if ("Incomplete".equalsIgnoreCase(result.problemsSolved())) {
             cell.setCellValue("Incomplete");
+            cell.setCellStyle(incompleteStyle);
+        } else if ("Pending".equalsIgnoreCase(result.problemsSolved())) {
+            cell.setCellValue("Pending");
             cell.setCellStyle(incompleteStyle);
         } else {
             cell.setCellValue("Error");
@@ -499,28 +709,102 @@ public class ExcelWriterService {
         return true;
     }
 
+    private int findExistingContestColumn(
+            Sheet sheet,
+            int headerRowIdx,
+            ContestHeaderSpec spec,
+            DataFormatter formatter
+    ) {
+        int rowIdx = headerRowIdx >= 1 ? headerRowIdx - 1 : 0;
+        Row row = sheet.getRow(rowIdx);
+        if (row == null || row.getLastCellNum() < 0) {
+            return -1;
+        }
+        String normShort = normalizeHeader(spec.attended());
+        String normFull = normalizeHeader(spec.fullAttended());
+        String normTopShort = normalizeHeader(spec.topLabel());
+        String normTopFull = normalizeHeader(spec.fullTopLabel());
+        String normLegacyDot = normalizeHeader(spec.legacyDotTopLabel());
+
+        for (int c = 0; c < row.getLastCellNum(); c++) {
+            String cellText = normalizeHeader(excelParserService.readCell(row, c, formatter));
+            if (cellText.isEmpty()) {
+                continue;
+            }
+            if (headerRowIdx >= 1) {
+                if (cellText.equals(normTopShort)
+                        || cellText.equals(normTopFull)
+                        || (!normLegacyDot.isEmpty() && cellText.equals(normLegacyDot))) {
+                    return c;
+                }
+            } else if (cellText.equals(normShort) || cellText.equals(normFull)) {
+                return c;
+            }
+        }
+        return -1;
+    }
+
+    private String normalizeHeader(String raw) {
+        if (raw == null || raw.isBlank()) {
+            return "";
+        }
+        return raw.replace('\u2026', ' ')
+                .replaceAll("\\s+", " ")
+                .trim()
+                .toLowerCase(Locale.ROOT);
+    }
+
+    private ContestHeaderSpec formatContestHeaders(String contestDate, String contestName) {
+        String rawDate = contestDate != null ? contestDate.trim() : "";
+        String ddMmYyyy = formatDdMmYyyy(rawDate);
+        String dotDate = formatDotDate(rawDate);
+        String baseName = contestName != null && !contestName.isBlank() ? contestName.trim() : "Contest";
+
+        String prefix = ddMmYyyy.isEmpty() ? "" : ddMmYyyy + " ";
+        String fullLabel = prefix + baseName;
+        String fullAttended = fullLabel + " - Attended";
+        String fullSolved = fullLabel + " - Solved";
+
+        int maxNameLen = Math.max(8, MAX_HEADER_LENGTH - prefix.length() - " - Attended".length());
+        boolean truncated = baseName.length() > maxNameLen;
+        String shortName = truncated
+                ? baseName.substring(0, Math.max(1, maxNameLen - 1)).trim() + "…"
+                : baseName;
+
+        String shortLabel = prefix + shortName;
+        String attended = shortLabel + " - Attended";
+        String solved = shortLabel + " - Solved";
+
+        String topLabel = ddMmYyyy.isEmpty() ? shortName : "DATE: " + ddMmYyyy + "\n" + shortName;
+        String fullTopLabel = ddMmYyyy.isEmpty() ? baseName : "DATE: " + ddMmYyyy + "\n" + baseName;
+        String legacyDotTopLabel = dotDate.isEmpty() ? "" : "DATE: " + dotDate + "\n" + baseName;
+        return new ContestHeaderSpec(
+                fullLabel, attended, solved, fullAttended, fullSolved,
+                topLabel, fullTopLabel, legacyDotTopLabel, truncated, baseName
+        );
+    }
+
     private void writeContestHeaders(
             XSSFWorkbook workbook,
             Sheet sheet,
             int headerRowIdx,
             int startCol,
-            String contestDate,
-            String contestName,
-            FontSpec fontSpec
+            ContestHeaderSpec spec,
+            CellStyle headerStyle,
+            Drawing<?> drawing,
+            CreationHelper creationHelper
     ) {
-        CellStyle headerStyle = createHeaderCellStyle(workbook, fontSpec);
-        String datePart = contestDate != null ? contestDate.trim() : "";
-        String baseName = contestName != null ? contestName.trim() : "Contest";
-
         if (headerRowIdx >= 1) {
             Row topRow = getOrCreateRow(sheet, headerRowIdx - 1);
             Cell mergedLeft = getOrCreateCell(topRow, startCol);
             Cell mergedRight = getOrCreateCell(topRow, startCol + 1);
-            String formattedDate = formatDotDate(datePart);
-            mergedLeft.setCellValue(formattedDate.isEmpty() ? baseName : "DATE: " + formattedDate + "\n" + baseName);
+            mergedLeft.setCellValue(spec.topLabel());
             mergedLeft.setCellStyle(headerStyle);
             mergedRight.setCellStyle(headerStyle);
             ensureMergedRegion(sheet, headerRowIdx - 1, startCol, startCol + 1);
+            if (spec.truncated() && drawing != null) {
+                attachCellComment(mergedLeft, spec.fullTopLabel(), drawing, creationHelper);
+            }
 
             Row subHeaderRow = getOrCreateRow(sheet, headerRowIdx);
             Cell c1 = getOrCreateCell(subHeaderRow, startCol);
@@ -531,16 +815,40 @@ public class ExcelWriterService {
             c2.setCellValue("NO OF\nPROBLEMS\nSOLVED");
             c2.setCellStyle(headerStyle);
         } else {
-            String label = datePart.isEmpty() ? baseName : datePart + " " + baseName;
             Row headerRow = getOrCreateRow(sheet, 0);
             Cell c1 = getOrCreateCell(headerRow, startCol);
-            c1.setCellValue(label + " - Attended");
+            c1.setCellValue(spec.attended());
             c1.setCellStyle(headerStyle);
+            if (spec.truncated() && drawing != null) {
+                attachCellComment(c1, spec.fullAttended(), drawing, creationHelper);
+            }
 
             Cell c2 = getOrCreateCell(headerRow, startCol + 1);
-            c2.setCellValue(label + " - Solved");
+            c2.setCellValue(spec.solved());
             c2.setCellStyle(headerStyle);
+            if (spec.truncated() && drawing != null) {
+                attachCellComment(c2, spec.fullSolved(), drawing, creationHelper);
+            }
         }
+    }
+
+    private void attachCellComment(
+            Cell cell,
+            String fullText,
+            Drawing<?> drawing,
+            CreationHelper creationHelper
+    ) {
+        if (cell.getCellComment() != null) {
+            cell.removeCellComment();
+        }
+        ClientAnchor anchor = creationHelper.createClientAnchor();
+        anchor.setCol1(cell.getColumnIndex());
+        anchor.setCol2(cell.getColumnIndex() + 4);
+        anchor.setRow1(cell.getRowIndex());
+        anchor.setRow2(cell.getRowIndex() + 3);
+        Comment comment = drawing.createCellComment(anchor);
+        comment.setString(creationHelper.createRichTextString(fullText));
+        cell.setCellComment(comment);
     }
 
     private void ensureMergedRegion(Sheet sheet, int rowIdx, int firstCol, int lastCol) {
@@ -611,6 +919,18 @@ public class ExcelWriterService {
         }
     }
 
+    private String formatDdMmYyyy(String isoDate) {
+        if (isoDate == null || isoDate.isBlank()) {
+            return "";
+        }
+        String trimmed = isoDate.trim();
+        try {
+            return LocalDate.parse(trimmed).format(DD_MM_YYYY_FORMAT);
+        } catch (DateTimeParseException ex) {
+            return trimmed;
+        }
+    }
+
     private Row getOrCreateRow(Sheet sheet, int rowIdx) {
         Row row = sheet.getRow(rowIdx);
         return row != null ? row : sheet.createRow(rowIdx);
@@ -668,6 +988,20 @@ public class ExcelWriterService {
         } catch (NumberFormatException ex) {
             return null;
         }
+    }
+
+    private record ContestHeaderSpec(
+            String fullLabel,
+            String attended,
+            String solved,
+            String fullAttended,
+            String fullSolved,
+            String topLabel,
+            String fullTopLabel,
+            String legacyDotTopLabel,
+            boolean truncated,
+            String fullContestName
+    ) {
     }
 
     private record FontSpec(String name, short size) {

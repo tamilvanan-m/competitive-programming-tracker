@@ -1,238 +1,1356 @@
-import { useState } from "react";
-import { AnimatePresence, motion } from "framer-motion";
-import { AlertCircle, CheckCircle2, Code2, Download, FileSpreadsheet, ShieldCheck, UploadCloud } from "lucide-react";
-import { deleteJob, uploadWorkbook } from "./api";
-import { PlatformFetchCard } from "./components/PlatformFetchCard";
-import { RankingCard } from "./components/RankingCard";
-import { StudentsPreviewCard } from "./components/StudentsPreviewCard";
+import { useEffect, useMemo, useRef, useState } from "react";
+import { MotionConfig } from "framer-motion";
+import { ShieldCheck } from "lucide-react";
+import {
+  checkDownloadAllDuplicates,
+  checkDownloadDuplicates,
+  deleteJob,
+  downloadBlob,
+  fetchJson,
+  lookupContests,
+  postJson,
+  uploadWorkbook,
+} from "./api";
+import { PreviewProgressView } from "./components/PreviewProgressView";
+import { ResultsOverviewView } from "./components/ResultsOverviewView";
+import { UploadSetupView } from "./components/UploadSetupView";
+import { WorkflowHeader } from "./components/WorkflowHeader";
+import {
+  ALL_PLATFORMS,
+  MAX_CONTESTS_PER_PLATFORM,
+  MAX_FILE_SIZE_BYTES,
+  MAX_TOTAL_CONTESTS,
+  buildContestSelection,
+  formatFileSize,
+  getContestSelectionKey,
+  getRetryableCount,
+  getTodayIst,
+  shiftDateStr,
+} from "./constants";
 
-const ALL_PLATFORMS = ["Codeforces", "LeetCode", "CodeChef"];
+const THEME_KEY = "cp-tracker-theme";
+
+function getInitialTheme() {
+  try {
+    const saved = window.localStorage.getItem(THEME_KEY);
+    if (saved === "light" || saved === "dark") return saved;
+  } catch {
+    // Ignore storage errors.
+  }
+  return "light";
+}
+
+function makeInitialDates() {
+  const today = getTodayIst();
+  return ALL_PLATFORMS.reduce((acc, p) => {
+    acc[p] = today;
+    return acc;
+  }, {});
+}
+
+function sortContestSelections(list) {
+  return [...list].sort((a, b) => {
+    const diff = (Number(a.startTimeSeconds) || 0) - (Number(b.startTimeSeconds) || 0);
+    if (diff !== 0) return diff;
+    const dateDiff = String(a.contestDate || "").localeCompare(String(b.contestDate || ""));
+    if (dateDiff !== 0) return dateDiff;
+    return String(a.contestTitle || "").localeCompare(String(b.contestTitle || ""));
+  });
+}
 
 export default function App() {
+  const [theme, setTheme] = useState(getInitialTheme);
+  const [activeStep, setActiveStep] = useState("upload"); // upload | preview-progress | results
   const [selectedPlatforms, setSelectedPlatforms] = useState(ALL_PLATFORMS);
+  const [selectedFeature, setSelectedFeature] = useState("contest"); // contest | particular-date | date-range | ranking
+  const [activeRunType, setActiveRunType] = useState(null); // contest | particular-date | date-range | ranking
+  const [resultsMode, setResultsMode] = useState("contest"); // contest | particular-date | date-range | ranking
+
+  // Upload & parsed preview state
   const [selectedFile, setSelectedFile] = useState(null);
-  const [dragging, setDragging] = useState(false);
   const [uploading, setUploading] = useState(false);
+  const [reparsing, setReparsing] = useState(false);
   const [uploadError, setUploadError] = useState("");
   const [preview, setPreview] = useState(null);
   const [activeJobId, setActiveJobId] = useState(null);
+  const [downloadedTaskIds, setDownloadedTaskIds] = useState({});
+
+  // Contest state (independent date, search, and multi-selection per platform)
+  const [contestDateByPlatform, setContestDateByPlatform] = useState(makeInitialDates);
+  const [searchingByPlatform, setSearchingByPlatform] = useState({});
+  const [foundContestsByPlatform, setFoundContestsByPlatform] = useState({});
+  const [hasSearchedByPlatform, setHasSearchedByPlatform] = useState({});
+  const [selectedContestsByPlatform, setSelectedContestsByPlatform] = useState({});
+  const [contestLookupErrorByPlatform, setContestLookupErrorByPlatform] = useState({});
+  const [contestLimitError, setContestLimitError] = useState("");
+  const [contestError, setContestError] = useState("");
+  const [expandedPlatform, setExpandedPlatform] = useState(ALL_PLATFORMS[0]);
+  const [contestTasks, setContestTasks] = useState({});
+  const [contestRunningByPlatform, setContestRunningByPlatform] = useState({});
+  const [contestDownloadingByPlatform, setContestDownloadingByPlatform] = useState({});
+  const [allDownloading, setAllDownloading] = useState(false);
+  const [checkingDuplicates, setCheckingDuplicates] = useState(false);
+  const [duplicatePrompt, setDuplicatePrompt] = useState(null);
+  const [downloadNotice, setDownloadNotice] = useState("");
+
+  // Particular Date state (Codeforces only)
+  const [singleDate, setSingleDate] = useState(getTodayIst);
+  const [dateTask, setDateTask] = useState(null);
+  const [dateRunning, setDateRunning] = useState(false);
+  const [dateError, setDateError] = useState("");
+  const [dateDownloading, setDateDownloading] = useState(false);
+
+  // Date Range state (Codeforces only)
+  const [rangeStart, setRangeStart] = useState(() => shiftDateStr(getTodayIst(), -6));
+  const [rangeEnd, setRangeEnd] = useState(getTodayIst);
+  const [rangeTask, setRangeTask] = useState(null);
+  const [rangeRunning, setRangeRunning] = useState(false);
+  const [rangeError, setRangeError] = useState("");
+  const [rangeDownloading, setRangeDownloading] = useState(false);
+
+  // Ranking state
+  const [rankingPlatforms, setRankingPlatforms] = useState(ALL_PLATFORMS);
+  const [rankingMetric, setRankingMetric] = useState("RATING");
+  const [rankingStartDate, setRankingStartDate] = useState(() => shiftDateStr(getTodayIst(), -29));
+  const [rankingEndDate, setRankingEndDate] = useState(getTodayIst);
+  const [rankingTask, setRankingTask] = useState(null);
+  const [rankingTasksByTab, setRankingTasksByTab] = useState({ rating: null, solved: null });
+  const [activeRankingTab, setActiveRankingTab] = useState("rating");
+  const [rankingRunning, setRankingRunning] = useState(false);
+  const [rankingError, setRankingError] = useState("");
+  const [rankingDownloading, setRankingDownloading] = useState(false);
+
+  // Track the exact configuration signature of the last started fetch per mode
+  const [lastRunSigByMode, setLastRunSigByMode] = useState({
+    contest: "",
+    "particular-date": "",
+    "date-range": "",
+    ranking: "",
+  });
+
+  // Polling timer refs
+  const contestTimersRef = useRef({});
+  const contestLookupSeqRef = useRef({});
+  const selectedContestsRef = useRef({});
+  const selectedPlatformsRef = useRef(selectedPlatforms);
+  const dateTimerRef = useRef(null);
+  const rangeTimerRef = useRef(null);
+  const rankingTimerRef = useRef(null);
+
+  useEffect(() => {
+    selectedContestsRef.current = selectedContestsByPlatform;
+  }, [selectedContestsByPlatform]);
+
+  useEffect(() => {
+    selectedPlatformsRef.current = selectedPlatforms;
+  }, [selectedPlatforms]);
+
+  useEffect(() => {
+    const root = document.documentElement;
+    root.classList.toggle("dark", theme === "dark");
+    root.style.colorScheme = theme;
+    try {
+      window.localStorage.setItem(THEME_KEY, theme);
+    } catch {
+      // Ignore storage errors.
+    }
+  }, [theme]);
+
+  useEffect(() => {
+    return () => stopAllPolling();
+  }, []);
+
+  function stopContestTimer(platform) {
+    if (contestTimersRef.current[platform]) {
+      clearTimeout(contestTimersRef.current[platform]);
+      delete contestTimersRef.current[platform];
+    }
+  }
+
+  function stopAllPolling() {
+    Object.keys(contestTimersRef.current).forEach((p) => stopContestTimer(p));
+    if (dateTimerRef.current) {
+      clearTimeout(dateTimerRef.current);
+      dateTimerRef.current = null;
+    }
+    if (rangeTimerRef.current) {
+      clearTimeout(rangeTimerRef.current);
+      rangeTimerRef.current = null;
+    }
+    if (rankingTimerRef.current) {
+      clearTimeout(rankingTimerRef.current);
+      rankingTimerRef.current = null;
+    }
+  }
+
+  function resetAllTasks() {
+    stopAllPolling();
+    setDownloadedTaskIds({});
+    setActiveRunType(null);
+    setContestError("");
+    setContestLimitError("");
+    setContestTasks({});
+    setContestRunningByPlatform({});
+    setContestDownloadingByPlatform({});
+    setAllDownloading(false);
+    setCheckingDuplicates(false);
+    setDuplicatePrompt(null);
+    setDownloadNotice("");
+    setDateTask(null);
+    setDateRunning(false);
+    setDateError("");
+    setDateDownloading(false);
+    setRangeTask(null);
+    setRangeRunning(false);
+    setRangeError("");
+    setRangeDownloading(false);
+    setRankingTask(null);
+    setRankingTasksByTab({ rating: null, solved: null });
+    setActiveRankingTab("rating");
+    setRankingRunning(false);
+    setRankingError("");
+    setRankingDownloading(false);
+    setLastRunSigByMode({
+      contest: "",
+      "particular-date": "",
+      "date-range": "",
+      ranking: "",
+    });
+  }
+
+  const parsedPlatforms = preview?.selectedPlatforms || [];
+  const unparsedSelected = useMemo(() => {
+    if (!preview) return [];
+    return selectedPlatforms.filter((p) => !parsedPlatforms.includes(p));
+  }, [preview, selectedPlatforms, parsedPlatforms]);
+
+  const activeParsedPlatforms = useMemo(
+    () => selectedPlatforms.filter((p) => parsedPlatforms.includes(p)),
+    [selectedPlatforms, parsedPlatforms]
+  );
+
+  const hasAnyProgressTask = useMemo(
+    () =>
+      Object.keys(contestTasks).length > 0 ||
+      Boolean(dateTask) ||
+      Boolean(rangeTask) ||
+      Boolean(rankingTask),
+    [contestTasks, dateTask, rangeTask, rankingTask]
+  );
+
+  const hasAnyFetchResult = useMemo(() => {
+    const contestDone = Object.values(contestTasks).some((t) => t?.status === "COMPLETED");
+    const rankingDone =
+      rankingTask?.status === "COMPLETED" ||
+      rankingTasksByTab.rating?.status === "COMPLETED" ||
+      rankingTasksByTab.solved?.status === "COMPLETED";
+    return contestDone || dateTask?.status === "COMPLETED" || rangeTask?.status === "COMPLETED" || rankingDone;
+  }, [contestTasks, dateTask, rangeTask, rankingTask, rankingTasksByTab]);
+
+  const enabledSteps = useMemo(
+    () => ({
+      upload: true,
+      "preview-progress": Boolean(preview),
+      results: hasAnyFetchResult,
+    }),
+    [preview, hasAnyFetchResult]
+  );
+
+  const runningSteps = useMemo(
+    () => ({
+      upload: uploading || reparsing,
+      "preview-progress":
+        Object.values(contestRunningByPlatform).some(Boolean) ||
+        dateRunning ||
+        rangeRunning ||
+        rankingRunning,
+      results: false,
+    }),
+    [uploading, reparsing, contestRunningByPlatform, dateRunning, rangeRunning, rankingRunning]
+  );
+
+  function toggleTheme() {
+    setTheme((prev) => (prev === "dark" ? "light" : "dark"));
+  }
 
   function togglePlatform(platform) {
-    setSelectedPlatforms((prev) =>
-      prev.includes(platform) ? prev.filter((p) => p !== platform) : [...prev, platform]
-    );
+    setSelectedPlatforms((prev) => {
+      const exists = prev.includes(platform);
+      const next = exists ? prev.filter((p) => p !== platform) : [...prev, platform];
+
+      // Auto-fallback if Codeforces is unchecked while a CF-only feature is selected
+      if (!next.includes("Codeforces")) {
+        setSelectedFeature((curr) =>
+          curr === "particular-date" || curr === "date-range" ? "contest" : curr
+        );
+      }
+      // Keep ranking metric valid
+      if (!(next.length === 1 && next[0] === "Codeforces")) {
+        setRankingMetric((curr) => (curr === "SOLVED_DATE_RANGE" ? "RATING" : curr));
+      }
+      if (preview) {
+        setRankingPlatforms((curr) => {
+          const validParsed = next.filter((p) => preview.selectedPlatforms.includes(p));
+          if (exists) return curr.filter((p) => p !== platform);
+          if (preview.selectedPlatforms.includes(platform) && !curr.includes(platform)) {
+            return [...curr, platform];
+          }
+          return curr.filter((p) => validParsed.includes(p));
+        });
+      } else {
+        setRankingPlatforms(next);
+      }
+      // Keep expanded platform pointing to a visible selected platform
+      setExpandedPlatform((curr) => {
+        if (!exists) return platform;
+        if (curr === platform) return next[0] || "";
+        return curr;
+      });
+      if (!exists) {
+        setContestDateByPlatform((dates) => (dates[platform] ? dates : { ...dates, [platform]: getTodayIst() }));
+      }
+      return next;
+    });
   }
 
-  function handleFileChosen(file) {
-    setUploadError("");
-    if (file) {
-      setSelectedFile(file);
+  function handleSelectCodeforcesOnly() {
+    setSelectedPlatforms(["Codeforces"]);
+    if (preview && parsedPlatforms.includes("Codeforces")) {
+      setRankingPlatforms(["Codeforces"]);
+    } else if (!preview) {
+      setRankingPlatforms(["Codeforces"]);
     }
   }
 
-  async function handleUpload(e) {
-    e.preventDefault();
+  function handleSelectFile(file) {
     setUploadError("");
+    if (!file) return;
+    if (!file.name.toLowerCase().endsWith(".xlsx")) {
+      setSelectedFile(null);
+      setUploadError("Only strict OOXML .xlsx files are supported.");
+      return;
+    }
+    if (file.size > MAX_FILE_SIZE_BYTES) {
+      setSelectedFile(null);
+      setUploadError(
+        `File is ${formatFileSize(file.size)}, which exceeds the ${formatFileSize(MAX_FILE_SIZE_BYTES)} limit.`
+      );
+      return;
+    }
+    setSelectedFile(file);
+  }
 
-    if (selectedPlatforms.length === 0) {
+  async function performUpload(file, platforms, isReparse = false, goToPreview = false) {
+    setUploadError("");
+    if (platforms.length === 0) {
       setUploadError("Please select at least one platform.");
-      return;
+      return false;
     }
-    if (!selectedFile) {
-      setUploadError("Please choose an .xlsx file to upload.");
-      return;
+    if (!file) {
+      setUploadError("Please choose an .xlsx file first.");
+      return false;
     }
+    if (isReparse) setReparsing(true);
+    else setUploading(true);
 
-    setUploading(true);
     try {
+      stopAllPolling();
       await deleteJob(activeJobId);
-      const data = await uploadWorkbook(selectedFile, selectedPlatforms);
+      const data = await uploadWorkbook(file, platforms);
+      resetAllTasks();
       setPreview(data);
       setActiveJobId(data.jobId);
+      setRankingPlatforms(data.selectedPlatforms || []);
+      if (goToPreview) {
+        setActiveStep("preview-progress");
+      }
+      return true;
     } catch (err) {
-      setPreview(null);
-      setActiveJobId(null);
+      if (!isReparse) {
+        setPreview(null);
+        setActiveJobId(null);
+      }
       setUploadError(err.message);
+      return false;
     } finally {
-      setUploading(false);
+      if (isReparse) setReparsing(false);
+      else setUploading(false);
     }
   }
 
-  async function handleClearAll() {
+  function handleContinueFromUpload() {
+    const needsUpload = !preview || !activeJobId || unparsedSelected.length > 0;
+    if (needsUpload) {
+      performUpload(selectedFile, selectedPlatforms, Boolean(preview && activeJobId), true);
+    } else {
+      setActiveStep("preview-progress");
+    }
+  }
+
+  function handleReparse() {
+    performUpload(selectedFile, selectedPlatforms, true, false);
+  }
+
+  async function handleClearSession() {
+    stopAllPolling();
     await deleteJob(activeJobId);
+    resetAllTasks();
     setPreview(null);
     setActiveJobId(null);
     setSelectedFile(null);
+    setContestDateByPlatform(makeInitialDates());
+    setFoundContestsByPlatform({});
+    setHasSearchedByPlatform({});
+    selectedContestsRef.current = {};
+    setSelectedContestsByPlatform({});
+    setContestLookupErrorByPlatform({});
+    setSearchingByPlatform({});
+    setContestLimitError("");
+    setExpandedPlatform(ALL_PLATFORMS[0]);
+    contestLookupSeqRef.current = {};
     setUploadError("");
+    setRankingPlatforms(selectedPlatforms);
+    setActiveStep("upload");
   }
 
+  function handleTempDeleted() {
+    stopAllPolling();
+    setContestRunningByPlatform({});
+    setDateRunning(false);
+    setRangeRunning(false);
+    setRankingRunning(false);
+    setActiveJobId(null);
+  }
+
+  function handleContestDateChangeForPlatform(platform, nextDate) {
+    contestLookupSeqRef.current[platform] = (contestLookupSeqRef.current[platform] || 0) + 1;
+    setContestDateByPlatform((prev) => ({ ...prev, [platform]: nextDate }));
+    setContestError("");
+    setContestLimitError("");
+    setSearchingByPlatform((prev) => ({ ...prev, [platform]: false }));
+    setFoundContestsByPlatform((prev) => {
+      const next = { ...prev };
+      delete next[platform];
+      return next;
+    });
+    setHasSearchedByPlatform((prev) => ({ ...prev, [platform]: false }));
+    setContestLookupErrorByPlatform((prev) => {
+      const next = { ...prev };
+      delete next[platform];
+      return next;
+    });
+    // NOTE: intentionally keeps selectedContestsByPlatform[platform] so earlier ticked contests persist as chips!
+  }
+
+  function countTotalSelected(map) {
+    return selectedPlatformsRef.current.reduce((sum, p) => sum + (map[p]?.length || 0), 0);
+  }
+
+  function addContestWithLimits(platform, selection) {
+    if (!selection) return;
+    const key = getContestSelectionKey(selection);
+    const currentMap = selectedContestsRef.current || {};
+    const existing = currentMap[platform] || [];
+    if (existing.some((item) => getContestSelectionKey(item) === key)) {
+      return;
+    }
+    if (existing.length >= MAX_CONTESTS_PER_PLATFORM) {
+      setContestLimitError(
+        `Maximum ${MAX_CONTESTS_PER_PLATFORM} contests allowed for ${platform}. Remove one to add another.`
+      );
+      return;
+    }
+    if (countTotalSelected(currentMap) >= MAX_TOTAL_CONTESTS) {
+      setContestLimitError(
+        `Maximum ${MAX_TOTAL_CONTESTS} contests allowed in total across all platforms. Remove one to add another.`
+      );
+      return;
+    }
+    const nextMap = {
+      ...currentMap,
+      [platform]: sortContestSelections([...existing, selection]),
+    };
+    selectedContestsRef.current = nextMap;
+    setContestLimitError("");
+    setSelectedContestsByPlatform(nextMap);
+  }
+
+  function handleToggleContestSelection(platform, rawContest, queryDate) {
+    const selection = buildContestSelection(platform, rawContest, queryDate);
+    if (!selection) return;
+    const key = getContestSelectionKey(selection);
+    const existing = (selectedContestsRef.current || {})[platform] || [];
+    if (existing.some((item) => getContestSelectionKey(item) === key)) {
+      handleRemoveSelectedContest(platform, key);
+      return;
+    }
+    addContestWithLimits(platform, selection);
+  }
+
+  function handleRemoveSelectedContest(platform, contestKey) {
+    const currentMap = selectedContestsRef.current || {};
+    const nextMap = {
+      ...currentMap,
+      [platform]: (currentMap[platform] || []).filter((item) => getContestSelectionKey(item) !== contestKey),
+    };
+    selectedContestsRef.current = nextMap;
+    setContestLimitError("");
+    setSelectedContestsByPlatform(nextMap);
+  }
+
+  function handleToggleExpandPlatform(platform) {
+    setExpandedPlatform((prev) => (prev === platform ? "" : platform));
+  }
+
+  // ---- Independent per-platform contest lookup ----
+  function handleFindContestsForPlatform(platform) {
+    setContestError("");
+    setContestLimitError("");
+    const queryDate = contestDateByPlatform[platform] || getTodayIst();
+    if (!queryDate) {
+      setContestLookupErrorByPlatform((prev) => ({ ...prev, [platform]: "Pick an IST date first." }));
+      return;
+    }
+
+    const seq = (contestLookupSeqRef.current[platform] || 0) + 1;
+    contestLookupSeqRef.current[platform] = seq;
+
+    setSearchingByPlatform((prev) => ({ ...prev, [platform]: true }));
+    setContestLookupErrorByPlatform((prev) => {
+      const next = { ...prev };
+      delete next[platform];
+      return next;
+    });
+
+    lookupContests(platform, queryDate)
+      .then((list) => {
+        if (contestLookupSeqRef.current[platform] !== seq) return;
+        const contests = Array.isArray(list) ? list : [];
+        setFoundContestsByPlatform((prev) => ({ ...prev, [platform]: contests }));
+        setHasSearchedByPlatform((prev) => ({ ...prev, [platform]: true }));
+        if (contests.length === 1) {
+          addContestWithLimits(platform, buildContestSelection(platform, contests[0], queryDate));
+        }
+        setSearchingByPlatform((prev) => ({ ...prev, [platform]: false }));
+      })
+      .catch((err) => {
+        if (contestLookupSeqRef.current[platform] !== seq) return;
+        setFoundContestsByPlatform((prev) => ({ ...prev, [platform]: [] }));
+        setHasSearchedByPlatform((prev) => ({ ...prev, [platform]: true }));
+        setContestLookupErrorByPlatform((prev) => ({
+          ...prev,
+          [platform]: err?.message || `Failed to load ${platform} contests.`,
+        }));
+        setSearchingByPlatform((prev) => ({ ...prev, [platform]: false }));
+      });
+  }
+
+  function pollContestTask(platform, taskId) {
+    stopContestTimer(platform);
+    const tick = async () => {
+      try {
+        const snapshot = await fetchJson(`/api/progress/${encodeURIComponent(taskId)}`);
+        setContestTasks((prev) => ({ ...prev, [platform]: snapshot }));
+        if (snapshot.status === "COMPLETED") {
+          setContestRunningByPlatform((prev) => ({ ...prev, [platform]: false }));
+          return;
+        }
+        if (snapshot.status === "FAILED") {
+          setContestRunningByPlatform((prev) => ({ ...prev, [platform]: false }));
+          setContestError(snapshot.errorMessage || `${platform} task failed.`);
+          return;
+        }
+        contestTimersRef.current[platform] = setTimeout(tick, 650);
+      } catch (err) {
+        setContestRunningByPlatform((prev) => ({ ...prev, [platform]: false }));
+        setContestError(err.message);
+      }
+    };
+    tick();
+  }
+
+  async function launchContestTask(platform, url, payload) {
+    stopContestTimer(platform);
+    setContestRunningByPlatform((prev) => ({ ...prev, [platform]: true }));
+    try {
+      const started = await postJson(url, payload);
+      setContestTasks((prev) => ({ ...prev, [platform]: started }));
+      pollContestTask(platform, started.taskId);
+    } catch (err) {
+      setContestRunningByPlatform((prev) => ({ ...prev, [platform]: false }));
+      setContestError(err.message);
+    }
+  }
+
+  async function startContestFetch() {
+    setContestError("");
+    setDownloadNotice("");
+    setDuplicatePrompt(null);
+    if (!activeJobId) {
+      setContestError("Temp file deleted or missing. Upload your .xlsx file first.");
+      return;
+    }
+
+    const missing = activeParsedPlatforms.find((p) => (selectedContestsByPlatform[p]?.length || 0) === 0);
+    if (missing) {
+      setContestError(`Select a ${missing} contest first.`);
+      return;
+    }
+
+    const flatContests = activeParsedPlatforms.flatMap((p) => selectedContestsByPlatform[p] || []);
+    if (flatContests.length === 0) {
+      setContestError("Find and select at least one contest first.");
+      return;
+    }
+    if (flatContests.length > MAX_TOTAL_CONTESTS) {
+      setContestError(`Maximum ${MAX_TOTAL_CONTESTS} contests allowed in total.`);
+      return;
+    }
+
+    activeParsedPlatforms.forEach((p) => stopContestTimer(p));
+    setContestRunningByPlatform(
+      activeParsedPlatforms.reduce((acc, p) => {
+        acc[p] = true;
+        return acc;
+      }, {})
+    );
+
+    try {
+      const data = await postJson(`/api/jobs/${encodeURIComponent(activeJobId)}/contests`, {
+        contests: flatContests,
+      });
+      const startedTasks = data?.tasks || {};
+      setContestTasks(startedTasks);
+      setActiveRunType("contest");
+      setResultsMode("contest");
+      setLastRunSigByMode((prev) => ({ ...prev, contest: currentRunSigByMode.contest }));
+      setActiveStep("preview-progress");
+      Object.entries(startedTasks).forEach(([platform, task]) => {
+        pollContestTask(platform, task.taskId);
+      });
+      activeParsedPlatforms.forEach((p) => {
+        if (!startedTasks[p]) {
+          setContestRunningByPlatform((prev) => ({ ...prev, [p]: false }));
+        }
+      });
+    } catch (err) {
+      setContestRunningByPlatform({});
+      setContestError(err.message);
+    }
+  }
+
+  function handleRetryContestPlatform(platform) {
+    const task = contestTasks[platform];
+    if (!activeJobId || !task?.taskId) return;
+    setContestError("");
+    launchContestTask(
+      platform,
+      `/api/jobs/${encodeURIComponent(activeJobId)}/retry/${encodeURIComponent(task.taskId)}`,
+      {}
+    );
+  }
+
+  function handleRetryAllContestFailed() {
+    if (!activeJobId) return;
+    setContestError("");
+    activeParsedPlatforms.forEach((platform) => {
+      const t = contestTasks[platform];
+      if (t?.taskId && getRetryableCount(t) > 0 && !contestRunningByPlatform[platform]) {
+        launchContestTask(
+          platform,
+          `/api/jobs/${encodeURIComponent(activeJobId)}/retry/${encodeURIComponent(t.taskId)}`,
+          {}
+        );
+      }
+    });
+  }
+
+  async function executeDownloadContestPlatform(platform, duplicateAction = "skip") {
+    const task = contestTasks[platform];
+    if (!activeJobId || !task?.taskId) {
+      setContestError("Upload session expired or already deleted.");
+      return;
+    }
+    setContestError("");
+    setDownloadNotice("");
+    setContestDownloadingByPlatform((prev) => ({ ...prev, [platform]: true }));
+    try {
+      const url = `/api/jobs/${encodeURIComponent(activeJobId)}/download/${encodeURIComponent(task.taskId)}?duplicateAction=${encodeURIComponent(duplicateAction)}&filename=${encodeURIComponent(preview?.filename || "")}`;
+      const result = await downloadBlob(url, `cp_tracker_${platform.toLowerCase()}.xlsx`);
+      setDownloadedTaskIds((prev) => ({ ...prev, [task.taskId]: true }));
+      if (result.skippedContests.length > 0) {
+        setDownloadNotice(`Skipped existing column(s): ${result.skippedContests.join(", ")}`);
+      }
+      if (result.jobDeleted) {
+        handleTempDeleted();
+      }
+    } catch (err) {
+      setContestError(err.message);
+    } finally {
+      setContestDownloadingByPlatform((prev) => ({ ...prev, [platform]: false }));
+    }
+  }
+
+  async function executeDownloadAllPlatforms(duplicateAction = "skip") {
+    if (!activeJobId) {
+      setContestError("Upload session expired or already deleted.");
+      return;
+    }
+    const taskIds = activeParsedPlatforms
+      .map((p) => contestTasks[p])
+      .filter((t) => t?.status === "COMPLETED" && t?.taskId)
+      .map((t) => t.taskId);
+    if (taskIds.length === 0) return;
+
+    setContestError("");
+    setDownloadNotice("");
+    setAllDownloading(true);
+    try {
+      const qs = taskIds.map((id) => `taskIds=${encodeURIComponent(id)}`).join("&");
+      const url = `/api/jobs/${encodeURIComponent(activeJobId)}/download-all?${qs}&duplicateAction=${encodeURIComponent(duplicateAction)}&filename=${encodeURIComponent(preview?.filename || "")}`;
+      const result = await downloadBlob(url, "cp_tracker_updated.xlsx");
+      setDownloadedTaskIds((prev) => {
+        const next = { ...prev };
+        taskIds.forEach((id) => {
+          next[id] = true;
+        });
+        return next;
+      });
+      if (result.skippedContests.length > 0) {
+        setDownloadNotice(`Skipped existing column(s): ${result.skippedContests.join(", ")}`);
+      }
+      handleTempDeleted();
+    } catch (err) {
+      setContestError(err.message);
+    } finally {
+      setAllDownloading(false);
+    }
+  }
+
+  async function handleDownloadContestPlatform(platform) {
+    const task = contestTasks[platform];
+    if (!activeJobId || !task?.taskId) {
+      setContestError("Upload session expired or already deleted.");
+      return;
+    }
+    setContestError("");
+    setDuplicatePrompt(null);
+    setCheckingDuplicates(true);
+    try {
+      const duplicates = await checkDownloadDuplicates(activeJobId, task.taskId);
+      if (duplicates.length > 0) {
+        setDuplicatePrompt({ target: platform, duplicates });
+        return;
+      }
+    } catch (err) {
+      setContestError(err.message);
+      return;
+    } finally {
+      setCheckingDuplicates(false);
+    }
+    await executeDownloadContestPlatform(platform, "skip");
+  }
+
+  async function handleDownloadAllContestPlatforms() {
+    if (!activeJobId) {
+      setContestError("Upload session expired or already deleted.");
+      return;
+    }
+    const taskIds = activeParsedPlatforms
+      .map((p) => contestTasks[p])
+      .filter((t) => t?.status === "COMPLETED" && t?.taskId)
+      .map((t) => t.taskId);
+    if (taskIds.length === 0) return;
+
+    setContestError("");
+    setDuplicatePrompt(null);
+    setCheckingDuplicates(true);
+    try {
+      const duplicates = await checkDownloadAllDuplicates(activeJobId, taskIds);
+      if (duplicates.length > 0) {
+        setDuplicatePrompt({ target: "ALL", duplicates });
+        return;
+      }
+    } catch (err) {
+      setContestError(err.message);
+      return;
+    } finally {
+      setCheckingDuplicates(false);
+    }
+    await executeDownloadAllPlatforms("skip");
+  }
+
+  async function handleConfirmDuplicateDownload(duplicateAction) {
+    const pending = duplicatePrompt;
+    setDuplicatePrompt(null);
+    if (!pending) return;
+    if (pending.target === "ALL") {
+      await executeDownloadAllPlatforms(duplicateAction);
+    } else {
+      await executeDownloadContestPlatform(pending.target, duplicateAction);
+    }
+  }
+
+  // ---- Simple Codeforces Date / Range Polling ----
+  function pollSimpleTask(taskId, setTask, setRunning, setErr, timerRef) {
+    if (timerRef.current) clearTimeout(timerRef.current);
+    const tick = async () => {
+      try {
+        const snapshot = await fetchJson(`/api/progress/${encodeURIComponent(taskId)}`);
+        setTask(snapshot);
+        if (snapshot.status === "COMPLETED") {
+          setRunning(false);
+          return;
+        }
+        if (snapshot.status === "FAILED") {
+          setRunning(false);
+          setErr(snapshot.errorMessage || "Task failed.");
+          return;
+        }
+        timerRef.current = setTimeout(tick, 650);
+      } catch (err) {
+        setRunning(false);
+        setErr(err.message);
+      }
+    };
+    tick();
+  }
+
+  async function startSimpleTask(url, payload, setTask, setRunning, setErr, timerRef, runType) {
+    setErr("");
+    if (!activeJobId) {
+      setErr("Upload session expired or deleted. Please upload your .xlsx file again.");
+      return;
+    }
+    if (timerRef.current) clearTimeout(timerRef.current);
+    setRunning(true);
+    try {
+      const started = await postJson(url, payload);
+      setTask(started);
+      if (runType) {
+        setActiveRunType(runType);
+        setResultsMode(runType);
+        setLastRunSigByMode((prev) => ({ ...prev, [runType]: currentRunSigByMode[runType] }));
+        setActiveStep("preview-progress");
+      }
+      pollSimpleTask(started.taskId, setTask, setRunning, setErr, timerRef);
+    } catch (err) {
+      setRunning(false);
+      setErr(err.message);
+    }
+  }
+
+  function startDateFetch() {
+    if (!singleDate) {
+      setDateError("Please pick an IST date.");
+      return;
+    }
+    startSimpleTask(
+      `/api/jobs/${encodeURIComponent(activeJobId)}/codeforces/date-range`,
+      { startDate: singleDate, endDate: singleDate },
+      setDateTask,
+      setDateRunning,
+      setDateError,
+      dateTimerRef,
+      "particular-date"
+    );
+  }
+
+  function handleRetryDate() {
+    if (!dateTask?.taskId || !activeJobId) return;
+    startSimpleTask(
+      `/api/jobs/${encodeURIComponent(activeJobId)}/retry/${encodeURIComponent(dateTask.taskId)}`,
+      {},
+      setDateTask,
+      setDateRunning,
+      setDateError,
+      dateTimerRef,
+      null
+    );
+  }
+
+  async function handleDownloadDate() {
+    if (!activeJobId || !dateTask?.taskId) {
+      setDateError("Upload session expired or already deleted.");
+      return;
+    }
+    setDateError("");
+    setDateDownloading(true);
+    try {
+      const url = `/api/jobs/${encodeURIComponent(activeJobId)}/download/${encodeURIComponent(dateTask.taskId)}?filename=${encodeURIComponent(preview?.filename || "")}`;
+      await downloadBlob(url, "cp_tracker_date.xlsx");
+      setDownloadedTaskIds((prev) => ({ ...prev, [dateTask.taskId]: true }));
+      handleTempDeleted();
+    } catch (err) {
+      setDateError(err.message);
+    } finally {
+      setDateDownloading(false);
+    }
+  }
+
+  function startRangeFetch() {
+    if (!rangeStart || !rangeEnd) {
+      setRangeError("Please pick both From and To IST dates.");
+      return;
+    }
+    if (rangeEnd < rangeStart) {
+      setRangeError("To Date cannot be earlier than From Date.");
+      return;
+    }
+    startSimpleTask(
+      `/api/jobs/${encodeURIComponent(activeJobId)}/codeforces/date-range`,
+      { startDate: rangeStart, endDate: rangeEnd },
+      setRangeTask,
+      setRangeRunning,
+      setRangeError,
+      rangeTimerRef,
+      "date-range"
+    );
+  }
+
+  function handleRetryRange() {
+    if (!rangeTask?.taskId || !activeJobId) return;
+    startSimpleTask(
+      `/api/jobs/${encodeURIComponent(activeJobId)}/retry/${encodeURIComponent(rangeTask.taskId)}`,
+      {},
+      setRangeTask,
+      setRangeRunning,
+      setRangeError,
+      rangeTimerRef,
+      null
+    );
+  }
+
+  async function handleDownloadRange() {
+    if (!activeJobId || !rangeTask?.taskId) {
+      setRangeError("Upload session expired or already deleted.");
+      return;
+    }
+    setRangeError("");
+    setRangeDownloading(true);
+    try {
+      const url = `/api/jobs/${encodeURIComponent(activeJobId)}/download/${encodeURIComponent(rangeTask.taskId)}?filename=${encodeURIComponent(preview?.filename || "")}`;
+      await downloadBlob(url, "cp_tracker_range.xlsx");
+      setDownloadedTaskIds((prev) => ({ ...prev, [rangeTask.taskId]: true }));
+      handleTempDeleted();
+    } catch (err) {
+      setRangeError(err.message);
+    } finally {
+      setRangeDownloading(false);
+    }
+  }
+
+  // ---- Ranking Handlers ----
+  function metricToRankingTab(metric) {
+    return metric === "RATING" ? "rating" : "solved";
+  }
+
+  function pollRankingTask(taskId, tabKey) {
+    if (rankingTimerRef.current) clearTimeout(rankingTimerRef.current);
+    const tick = async () => {
+      try {
+        const snapshot = await fetchJson(`/api/ranking/progress/${encodeURIComponent(taskId)}`);
+        const resolvedTab = tabKey || metricToRankingTab(snapshot.metric);
+        setRankingTask(snapshot);
+        setRankingTasksByTab((prev) => ({ ...prev, [resolvedTab]: snapshot }));
+        if (snapshot.status === "COMPLETED") {
+          setRankingRunning(false);
+          return;
+        }
+        if (snapshot.status === "FAILED") {
+          setRankingRunning(false);
+          setRankingError(snapshot.errorMessage || "Ranking task failed.");
+          return;
+        }
+        rankingTimerRef.current = setTimeout(tick, 650);
+      } catch (err) {
+        setRankingRunning(false);
+        setRankingError(err.message);
+      }
+    };
+    tick();
+  }
+
+  async function startRankingFetch(navigateToProgress = true, overrideMetric = null) {
+    setRankingError("");
+    if (!activeJobId) {
+      setRankingError("Upload session expired or deleted. Please upload your .xlsx file again.");
+      return;
+    }
+    const targetPlatforms = rankingPlatforms.filter((p) => parsedPlatforms.includes(p));
+    if (targetPlatforms.length === 0) {
+      setRankingError("Select at least one parsed platform to rank.");
+      return;
+    }
+    const metricToRun = overrideMetric || rankingMetric;
+    if (metricToRun === "SOLVED_DATE_RANGE") {
+      if (targetPlatforms.length !== 1 || targetPlatforms[0] !== "Codeforces") {
+        setRankingError("Date range solved ranking is supported for Codeforces only.");
+        return;
+      }
+      if (!rankingStartDate || !rankingEndDate) {
+        setRankingError("Please pick both From and To IST dates.");
+        return;
+      }
+      if (rankingEndDate < rankingStartDate) {
+        setRankingError("To Date cannot be earlier than From Date.");
+        return;
+      }
+    }
+
+    const tabKey = metricToRankingTab(metricToRun);
+    if (rankingTimerRef.current) clearTimeout(rankingTimerRef.current);
+    setRankingRunning(true);
+    setActiveRankingTab(tabKey);
+    try {
+      const started = await postJson(`/api/jobs/${encodeURIComponent(activeJobId)}/ranking`, {
+        platforms: targetPlatforms,
+        metric: metricToRun,
+        startDate: rankingStartDate,
+        endDate: rankingEndDate,
+      });
+      setRankingTask(started);
+      setRankingTasksByTab((prev) => ({ ...prev, [tabKey]: started }));
+      if (overrideMetric) {
+        setRankingMetric(overrideMetric);
+      }
+      const nextSig = JSON.stringify([
+        targetPlatforms,
+        metricToRun,
+        metricToRun === "SOLVED_DATE_RANGE" ? rankingStartDate : "",
+        metricToRun === "SOLVED_DATE_RANGE" ? rankingEndDate : "",
+      ]);
+      if (navigateToProgress) {
+        setActiveRunType("ranking");
+        setResultsMode("ranking");
+        setLastRunSigByMode((prev) => ({ ...prev, ranking: nextSig }));
+        setActiveStep("preview-progress");
+      } else {
+        setResultsMode("ranking");
+        setLastRunSigByMode((prev) => ({ ...prev, ranking: nextSig }));
+      }
+      pollRankingTask(started.taskId, tabKey);
+    } catch (err) {
+      setRankingRunning(false);
+      setRankingError(err.message);
+    }
+  }
+
+  async function handleRetryRanking(targetTab = null, goToProgress = false) {
+    const tabKey = targetTab || activeRankingTab;
+    const taskToRetry = (targetTab ? rankingTasksByTab[targetTab] : null) || rankingTask;
+    if (!activeJobId || !taskToRetry?.taskId) return;
+    setRankingError("");
+    if (rankingTimerRef.current) clearTimeout(rankingTimerRef.current);
+    setRankingRunning(true);
+    if (goToProgress) {
+      setSelectedFeature("ranking");
+      setActiveRunType("ranking");
+      setResultsMode("ranking");
+      setActiveRankingTab(tabKey);
+      setActiveStep("preview-progress");
+    }
+    try {
+      const started = await postJson(
+        `/api/jobs/${encodeURIComponent(activeJobId)}/ranking/retry/${encodeURIComponent(taskToRetry.taskId)}`,
+        {}
+      );
+      setRankingTask(started);
+      setRankingTasksByTab((prev) => ({ ...prev, [tabKey]: started }));
+      pollRankingTask(started.taskId, tabKey);
+    } catch (err) {
+      setRankingRunning(false);
+      setRankingError(err.message);
+    }
+  }
+
+  async function handleDownloadRanking(targetTab = null) {
+    const taskToDownload = (targetTab ? rankingTasksByTab[targetTab] : null) || rankingTask;
+    if (!activeJobId || !taskToDownload?.taskId) {
+      setRankingError("Upload session expired or already deleted.");
+      return;
+    }
+    setRankingError("");
+    setRankingDownloading(true);
+    try {
+      const url = `/api/jobs/${encodeURIComponent(activeJobId)}/ranking/download/${encodeURIComponent(taskToDownload.taskId)}?filename=${encodeURIComponent(preview?.filename || "")}`;
+      await downloadBlob(url, "cp_tracker_ranking.xlsx");
+      setDownloadedTaskIds((prev) => ({ ...prev, [taskToDownload.taskId]: true }));
+      handleTempDeleted();
+    } catch (err) {
+      setRankingError(err.message);
+    } finally {
+      setRankingDownloading(false);
+    }
+  }
+
+  function handleStartFromPreview() {
+    if (selectedFeature === "contest") startContestFetch();
+    else if (selectedFeature === "particular-date") startDateFetch();
+    else if (selectedFeature === "date-range") startRangeFetch();
+    else startRankingFetch(true);
+  }
+
+  const currentRunSigByMode = useMemo(
+    () => ({
+      contest: JSON.stringify(
+        activeParsedPlatforms.map((p) => [
+          p,
+          (selectedContestsByPlatform[p] || []).map((c) => getContestSelectionKey(c)),
+        ])
+      ),
+      "particular-date": JSON.stringify([singleDate]),
+      "date-range": JSON.stringify([rangeStart, rangeEnd]),
+      ranking: JSON.stringify([
+        rankingPlatforms.filter((p) => parsedPlatforms.includes(p)),
+        rankingMetric,
+        rankingMetric === "SOLVED_DATE_RANGE" ? rankingStartDate : "",
+        rankingMetric === "SOLVED_DATE_RANGE" ? rankingEndDate : "",
+      ]),
+    }),
+    [
+      activeParsedPlatforms,
+      selectedContestsByPlatform,
+      singleDate,
+      rangeStart,
+      rangeEnd,
+      rankingPlatforms,
+      parsedPlatforms,
+      rankingMetric,
+      rankingStartDate,
+      rankingEndDate,
+    ]
+  );
+
+  const hasStartedCurrentMode = useMemo(() => {
+    const matchesSig = Boolean(
+      lastRunSigByMode[selectedFeature] && lastRunSigByMode[selectedFeature] === currentRunSigByMode[selectedFeature]
+    );
+    if (selectedFeature === "contest") {
+      return (
+        Object.values(contestRunningByPlatform).some(Boolean) ||
+        (matchesSig && activeParsedPlatforms.some((p) => Boolean(contestTasks[p])))
+      );
+    }
+    if (selectedFeature === "particular-date") {
+      return dateRunning || (matchesSig && Boolean(dateTask));
+    }
+    if (selectedFeature === "date-range") {
+      return rangeRunning || (matchesSig && Boolean(rangeTask));
+    }
+    return rankingRunning || (matchesSig && Boolean(rankingTask));
+  }, [
+    selectedFeature,
+    lastRunSigByMode,
+    currentRunSigByMode,
+    contestRunningByPlatform,
+    activeParsedPlatforms,
+    contestTasks,
+    dateRunning,
+    dateTask,
+    rangeRunning,
+    rangeTask,
+    rankingRunning,
+    rankingTask,
+  ]);
+
+  const previewStarting =
+    selectedFeature === "contest"
+      ? Object.values(contestRunningByPlatform).some(Boolean)
+      : selectedFeature === "particular-date"
+        ? dateRunning
+        : selectedFeature === "date-range"
+          ? rangeRunning
+          : rankingRunning;
+
+  const canStartPreview =
+    Boolean(activeJobId) &&
+    !previewStarting &&
+    (selectedFeature === "contest"
+      ? activeParsedPlatforms.length > 0 &&
+        activeParsedPlatforms.every((p) => (selectedContestsByPlatform[p]?.length || 0) > 0)
+      : selectedFeature === "particular-date"
+        ? Boolean(singleDate) && activeParsedPlatforms.includes("Codeforces")
+        : selectedFeature === "date-range"
+          ? Boolean(rangeStart && rangeEnd && rangeEnd >= rangeStart) && activeParsedPlatforms.includes("Codeforces")
+          : rankingPlatforms.filter((p) => parsedPlatforms.includes(p)).length > 0);
+
+  const resultsError =
+    resultsMode === "contest"
+      ? contestError
+      : resultsMode === "particular-date"
+        ? dateError
+        : resultsMode === "date-range"
+          ? rangeError
+          : rankingError;
+
   return (
-    <div className="min-h-screen bg-canvas text-ink">
-      <header className="border-b border-outline-variant/60 bg-white/90 backdrop-blur">
-        <div className="mx-auto flex max-w-7xl flex-wrap items-center justify-between gap-4 px-4 py-4 sm:px-6">
-          <div className="flex items-center gap-3">
-            <div className="flex h-10 w-10 items-center justify-center rounded-xl bg-brand text-white shadow-sm">
-              <Code2 className="h-5 w-5" />
-            </div>
-            <div>
-              <h1 className="font-display text-xl font-bold tracking-tight text-ink sm:text-2xl">CP Tracker</h1>
-              <p className="text-xs text-ink-muted sm:text-sm">
-                Faculty dashboard for Codeforces, LeetCode &amp; CodeChef attendance, solved counts, and rankings
-              </p>
-            </div>
-          </div>
+    <MotionConfig reducedMotion="user">
+      <div className="min-h-screen w-full overflow-x-hidden bg-canvas text-ink flex flex-col">
+        <WorkflowHeader
+          activeStep={activeStep}
+          onSelectStep={setActiveStep}
+          enabledSteps={enabledSteps}
+          runningSteps={runningSteps}
+          theme={theme}
+          onToggleTheme={toggleTheme}
+        />
 
-          <div className="flex flex-wrap items-center gap-2.5">
-            <span className="inline-flex items-center gap-1.5 rounded-full bg-surface-low px-3 py-1.5 text-xs font-medium text-ink-muted">
-              <ShieldCheck className="h-3.5 w-3.5 text-status-success" />
-              No Login &middot; No DB &middot; Auto-Delete
-            </span>
-            <a href="/api/sample-template" className="cp-btn-secondary px-3.5 py-2 text-xs">
-              <Download className="h-3.5 w-3.5" />
-              Download Sample .xlsx
-            </a>
-          </div>
-        </div>
-      </header>
-
-      <main className="mx-auto max-w-7xl space-y-6 px-4 py-6 sm:px-6 sm:py-8">
-        <motion.section
-          initial={{ opacity: 0, y: 8 }}
-          animate={{ opacity: 1, y: 0 }}
-          transition={{ duration: 0.22, ease: [0.2, 0, 0, 1] }}
-          className="cp-card"
-        >
-          <div className="flex flex-wrap items-start justify-between gap-3">
-            <div>
-              <h2 className="font-display text-lg font-semibold text-ink">
-                Step 1: Upload Student Excel &amp; Select Platforms
-              </h2>
-              <p className="mt-1 text-sm text-ink-muted">
-                Use separate sheets (<code className="rounded bg-surface-mid px-1.5 py-0.5 font-mono text-xs">Codeforces</code>,{" "}
-                <code className="rounded bg-surface-mid px-1.5 py-0.5 font-mono text-xs">LeetCode</code>,{" "}
-                <code className="rounded bg-surface-mid px-1.5 py-0.5 font-mono text-xs">CodeChef</code>) <strong>or</strong>{" "}
-                one general sheet with <code className="rounded bg-surface-mid px-1.5 py-0.5 font-mono text-xs">Codeforces ID</code>,{" "}
-                <code className="rounded bg-surface-mid px-1.5 py-0.5 font-mono text-xs">LeetCode ID</code>,{" "}
-                <code className="rounded bg-surface-mid px-1.5 py-0.5 font-mono text-xs">CodeChef ID</code> (missing sheets auto-create on first download).
-              </p>
-            </div>
-            <span className="cp-pill">.xlsx only &middot; max 2 MB &middot; 200 rows/sheet &middot; 5 uploads/min</span>
-          </div>
-
-          <form onSubmit={handleUpload} className="mt-5 space-y-5">
-            <div>
-              <span className="mb-2 block text-xs font-semibold uppercase tracking-wide text-ink-muted">
-                Platforms to Fetch
-              </span>
-              <div className="flex flex-wrap gap-2.5">
-                {ALL_PLATFORMS.map((platform) => {
-                  const checked = selectedPlatforms.includes(platform);
-                  return (
-                    <label
-                      key={platform}
-                      className={`inline-flex cursor-pointer items-center gap-2 rounded-xl border px-4 py-2.5 text-sm font-semibold transition duration-150 ${
-                        checked
-                          ? "border-brand bg-brand-tint text-brand-on-tint"
-                          : "border-outline-variant bg-surface-low text-ink-muted hover:text-ink"
-                      }`}
-                    >
-                      <input
-                        type="checkbox"
-                        checked={checked}
-                        onChange={() => togglePlatform(platform)}
-                        className="accent-brand"
-                      />
-                      <span>{platform}</span>
-                    </label>
-                  );
-                })}
-              </div>
-            </div>
-
-            <label
-              onDragOver={(e) => {
-                e.preventDefault();
-                setDragging(true);
+        <main className="mx-auto w-full max-w-7xl flex-1 px-4 py-6 md:px-6 md:py-7">
+          {activeStep === "upload" ? (
+            <UploadSetupView
+              selectedPlatforms={selectedPlatforms}
+              onTogglePlatform={togglePlatform}
+              selectedFeature={selectedFeature}
+              onSelectFeature={setSelectedFeature}
+              selectedFile={selectedFile}
+              onSelectFile={handleSelectFile}
+              onClearFile={() => {
+                setSelectedFile(null);
+                setUploadError("");
               }}
-              onDragLeave={() => setDragging(false)}
-              onDrop={(e) => {
-                e.preventDefault();
-                setDragging(false);
-                const dropped = e.dataTransfer?.files?.[0];
-                if (dropped) handleFileChosen(dropped);
-              }}
-              className={`flex cursor-pointer flex-col items-center justify-center gap-2 rounded-2xl border-2 border-dashed p-6 text-center transition duration-150 ${
-                dragging
-                  ? "border-brand bg-brand-tint/60"
-                  : "border-outline-variant/80 bg-surface-low/60 hover:border-brand/60 hover:bg-brand-tint/30"
-              }`}
-            >
-              <div className="flex h-11 w-11 items-center justify-center rounded-full bg-brand-tint text-brand">
-                {selectedFile ? <FileSpreadsheet className="h-5 w-5" /> : <UploadCloud className="h-5 w-5" />}
-              </div>
-              {selectedFile ? (
-                <div className="space-y-0.5">
-                  <p className="font-mono text-sm font-semibold text-ink">{selectedFile.name}</p>
-                  <p className="text-xs text-ink-muted">Click or drop another .xlsx file to replace</p>
-                </div>
-              ) : (
-                <div className="space-y-0.5">
-                  <p className="text-sm font-semibold text-ink">Drop your .xlsx workbook here, or click to browse</p>
-                  <p className="text-xs text-ink-muted">Strict OOXML .xlsx only &middot; up to 2 MB</p>
-                </div>
-              )}
-              <input
-                type="file"
-                accept=".xlsx"
-                onChange={(e) => {
-                  const file = e.target.files?.[0];
-                  if (file) handleFileChosen(file);
-                }}
-                className="sr-only"
-              />
-            </label>
-
-            {uploadError ? (
-              <div className="flex items-start gap-2.5 rounded-xl border border-status-error/30 bg-status-error-bg px-4 py-3 text-sm text-status-error-ink">
-                <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" />
-                <span>{uploadError}</span>
-              </div>
-            ) : null}
-
-            <div className="flex flex-wrap items-center gap-3">
-              <button type="submit" disabled={uploading} className="cp-btn-primary">
-                <CheckCircle2 className="h-4 w-4" />
-                {uploading ? "Uploading & Parsing..." : "Upload & Preview Students"}
-              </button>
-            </div>
-          </form>
-        </motion.section>
-
-        <AnimatePresence mode="wait">
-          {preview ? (
-            <div key={preview.jobId} className="space-y-6">
-              <StudentsPreviewCard preview={preview} onClear={handleClearAll} />
-
-              {preview.selectedPlatforms.map((platform) => (
-                <PlatformFetchCard
-                  key={`${preview.jobId}-${platform}`}
-                  platform={platform}
-                  jobId={activeJobId}
-                  filename={preview.filename}
-                  onTempDeleted={() => setActiveJobId(null)}
-                />
-              ))}
-
-              <RankingCard
-                jobId={activeJobId}
-                filename={preview.filename}
-                availablePlatforms={preview.selectedPlatforms}
-                onTempDeleted={() => setActiveJobId(null)}
-              />
-            </div>
+              uploading={uploading}
+              reparsing={reparsing}
+              uploadError={uploadError}
+              preview={preview}
+              activeJobId={activeJobId}
+              unparsedSelected={unparsedSelected}
+              onReparse={handleReparse}
+              onContinue={handleContinueFromUpload}
+              contestDateByPlatform={contestDateByPlatform}
+              onChangeContestDate={handleContestDateChangeForPlatform}
+              searchingByPlatform={searchingByPlatform}
+              foundContestsByPlatform={foundContestsByPlatform}
+              hasSearchedByPlatform={hasSearchedByPlatform}
+              selectedContestsByPlatform={selectedContestsByPlatform}
+              contestLookupErrorByPlatform={contestLookupErrorByPlatform}
+              contestLimitError={contestLimitError}
+              contestError={contestError}
+              expandedPlatform={expandedPlatform}
+              onToggleExpandPlatform={handleToggleExpandPlatform}
+              onFindContestsForPlatform={handleFindContestsForPlatform}
+              onToggleContestSelection={handleToggleContestSelection}
+              onRemoveSelectedContest={handleRemoveSelectedContest}
+              singleDate={singleDate}
+              setSingleDate={setSingleDate}
+              rangeStart={rangeStart}
+              setRangeStart={setRangeStart}
+              rangeEnd={rangeEnd}
+              setRangeEnd={setRangeEnd}
+              rankingMetric={rankingMetric}
+              setRankingMetric={setRankingMetric}
+              rankingStartDate={rankingStartDate}
+              setRankingStartDate={setRankingStartDate}
+              rankingEndDate={rankingEndDate}
+              setRankingEndDate={setRankingEndDate}
+              onSelectCodeforcesOnly={handleSelectCodeforcesOnly}
+            />
           ) : null}
-        </AnimatePresence>
-      </main>
-    </div>
+
+          {activeStep === "preview-progress" && preview ? (
+            <PreviewProgressView
+              preview={preview}
+              activeJobId={activeJobId}
+              selectedFeature={selectedFeature}
+              activePlatforms={activeParsedPlatforms}
+              selectedContestsByPlatform={selectedContestsByPlatform}
+              contestTasks={contestTasks}
+              contestRunningByPlatform={contestRunningByPlatform}
+              contestError={contestError}
+              singleDate={singleDate}
+              dateTask={dateTask}
+              dateRunning={dateRunning}
+              dateError={dateError}
+              rangeStart={rangeStart}
+              rangeEnd={rangeEnd}
+              rangeTask={rangeTask}
+              rangeRunning={rangeRunning}
+              rangeError={rangeError}
+              rankingPlatforms={rankingPlatforms}
+              rankingMetric={rankingMetric}
+              rankingStartDate={rankingStartDate}
+              rankingEndDate={rankingEndDate}
+              rankingTask={rankingTask}
+              rankingRunning={rankingRunning}
+              rankingError={rankingError}
+              hasStartedCurrentMode={hasStartedCurrentMode}
+              canStart={canStartPreview}
+              starting={previewStarting}
+              onStartFetch={handleStartFromPreview}
+              onRetryContestPlatform={handleRetryContestPlatform}
+              onRetryAllContestFailed={handleRetryAllContestFailed}
+              onRetryDate={handleRetryDate}
+              onRetryRange={handleRetryRange}
+              onRetryRanking={() => handleRetryRanking(null, false)}
+              onBackToSetup={() => setActiveStep("upload")}
+              onGoToResults={() => {
+                setResultsMode(selectedFeature);
+                setActiveStep("results");
+              }}
+              onClearSession={handleClearSession}
+            />
+          ) : null}
+
+          {activeStep === "results" ? (
+            <ResultsOverviewView
+              resultsMode={resultsMode}
+              preview={preview}
+              activeJobId={activeJobId}
+              activePlatforms={activeParsedPlatforms}
+              contestTasks={contestTasks}
+              contestRunningByPlatform={contestRunningByPlatform}
+              contestDownloadingByPlatform={contestDownloadingByPlatform}
+              allDownloading={allDownloading}
+              checkingDuplicates={checkingDuplicates}
+              duplicatePrompt={duplicatePrompt}
+              downloadNotice={downloadNotice}
+              dateTask={dateTask}
+              dateRunning={dateRunning}
+              dateDownloading={dateDownloading}
+              rangeTask={rangeTask}
+              rangeRunning={rangeRunning}
+              rangeDownloading={rangeDownloading}
+              rankingPlatforms={rankingPlatforms.filter((p) => parsedPlatforms.includes(p))}
+              rankingMetric={rankingMetric}
+              setRankingMetric={setRankingMetric}
+              rankingStartDate={rankingStartDate}
+              setRankingStartDate={setRankingStartDate}
+              rankingEndDate={rankingEndDate}
+              setRankingEndDate={setRankingEndDate}
+              rankingTasksByTab={rankingTasksByTab}
+              activeRankingTab={activeRankingTab}
+              onSelectRankingTab={setActiveRankingTab}
+              rankingRunning={rankingRunning}
+              rankingDownloading={rankingDownloading}
+              onFetchRankingTab={(_tabId, metricToRun) => startRankingFetch(false, metricToRun)}
+              onRetryRankingAndGoToProgress={(tabId) => handleRetryRanking(tabId, true)}
+              onDownloadRanking={handleDownloadRanking}
+              downloadedTaskIds={downloadedTaskIds}
+              error={resultsError}
+              onRetryContestPlatform={handleRetryContestPlatform}
+              onRetryDate={handleRetryDate}
+              onRetryRange={handleRetryRange}
+              onDownloadContestPlatform={handleDownloadContestPlatform}
+              onDownloadAllContestPlatforms={handleDownloadAllContestPlatforms}
+              onConfirmDuplicateDownload={handleConfirmDuplicateDownload}
+              onCancelDuplicatePrompt={() => setDuplicatePrompt(null)}
+              onDownloadDate={handleDownloadDate}
+              onDownloadRange={handleDownloadRange}
+              onBackToProgress={() => {
+                setSelectedFeature(resultsMode);
+                setActiveStep("preview-progress");
+              }}
+            />
+          ) : null}
+        </main>
+
+        <footer className="border-t border-outline-variant bg-card/60 py-3 text-center text-xs text-ink-subtle">
+          <div className="mx-auto flex max-w-7xl flex-wrap items-center justify-center gap-2 px-4">
+            <ShieldCheck className="h-3.5 w-3.5 text-success" aria-hidden="true" />
+            <span>Stateless &middot; No login &middot; No database &middot; Temp files auto-deleted on download or after 15 minutes</span>
+          </div>
+        </footer>
+      </div>
+    </MotionConfig>
   );
 }

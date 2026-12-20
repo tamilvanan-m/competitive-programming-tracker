@@ -332,8 +332,8 @@ class TrackerPhase6CodeChefTests {
             assertEquals("2", fmt.formatCellValue(sheet.getRow(1).getCell(4)));
 
             // New contest columns written into cols 5 & 6.
-            assertEquals("2026-11-11 Starters 264 (Rated) - Attended", fmt.formatCellValue(sheet.getRow(0).getCell(5)));
-            assertEquals("2026-11-11 Starters 264 (Rated) - Solved", fmt.formatCellValue(sheet.getRow(0).getCell(6)));
+            assertEquals("11-11-2026 Starters 264 (Rated) - Attended", fmt.formatCellValue(sheet.getRow(0).getCell(5)));
+            assertEquals("11-11-2026 Starters 264 (Rated) - Solved", fmt.formatCellValue(sheet.getRow(0).getCell(6)));
 
             assertEquals("Yes", fmt.formatCellValue(sheet.getRow(1).getCell(5)));
             assertEquals("3", fmt.formatCellValue(sheet.getRow(1).getCell(6)));

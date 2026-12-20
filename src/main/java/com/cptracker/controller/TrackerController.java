@@ -5,10 +5,12 @@ import com.cptracker.model.CodeChefContest;
 import com.cptracker.model.CodeChefContestFetchRequest;
 import com.cptracker.model.CodeforcesContest;
 import com.cptracker.model.ContestFetchRequest;
+import com.cptracker.model.ContestSelection;
 import com.cptracker.model.DateRangeFetchRequest;
 import com.cptracker.model.FetchTaskStatus;
 import com.cptracker.model.LeetCodeContest;
 import com.cptracker.model.LeetCodeContestFetchRequest;
+import com.cptracker.model.MultiContestFetchRequest;
 import com.cptracker.model.ParseResult;
 import com.cptracker.model.RankingRequest;
 import com.cptracker.model.RankingTaskStatus;
@@ -46,8 +48,11 @@ import java.nio.file.Path;
 import java.time.LocalDate;
 import java.time.format.DateTimeParseException;
 import java.util.ArrayList;
+import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 /**
  * REST controller for Excel uploads, Codeforces contest lookup, background queue jobs, and progress polling.
@@ -159,14 +164,18 @@ public class TrackerController {
     }
 
     /**
-     * Queues a background Codeforces contest fetch for an uploaded job and returns the task ID immediately.
+     * Queues a background Codeforces single- or multi-contest fetch for an uploaded job.
      */
     @PostMapping("/jobs/{jobId}/codeforces/contest")
     public ResponseEntity<?> startCodeforcesContestFetch(
             @PathVariable String jobId,
             @RequestBody ContestFetchRequest body
     ) {
-        if (body == null || body.contestId() <= 0) {
+        if (body == null) {
+            return ResponseEntity.badRequest().body(Map.of("error", "Please select a valid Codeforces contest."));
+        }
+        boolean hasList = body.contests() != null && !body.contests().isEmpty();
+        if (!hasList && body.contestId() <= 0) {
             return ResponseEntity.badRequest().body(Map.of("error", "Please select a valid Codeforces contest."));
         }
 
@@ -185,19 +194,29 @@ public class TrackerController {
                 List.of("Codeforces")
         );
 
-        String contestName = body.contestName() != null && !body.contestName().isBlank()
-                ? body.contestName().trim()
-                : "Contest #" + body.contestId();
-        String contestDate = body.contestDate() != null ? body.contestDate().trim() : "";
+        try {
+            if (hasList) {
+                FetchTaskStatus status = platformQueueService.enqueueMultiContest(
+                        jobId, "Codeforces", body.contests(), cfParsed.students()
+                );
+                return ResponseEntity.status(HttpStatus.ACCEPTED).body(status);
+            }
+            String contestName = body.contestName() != null && !body.contestName().isBlank()
+                    ? body.contestName().trim()
+                    : "Contest #" + body.contestId();
+            String contestDate = body.contestDate() != null ? body.contestDate().trim() : "";
 
-        FetchTaskStatus status = platformQueueService.enqueueCodeforcesContest(
-                jobId,
-                contestDate,
-                body.contestId(),
-                contestName,
-                cfParsed.students()
-        );
-        return ResponseEntity.status(HttpStatus.ACCEPTED).body(status);
+            FetchTaskStatus status = platformQueueService.enqueueCodeforcesContest(
+                    jobId,
+                    contestDate,
+                    body.contestId(),
+                    contestName,
+                    cfParsed.students()
+            );
+            return ResponseEntity.status(HttpStatus.ACCEPTED).body(status);
+        } catch (IllegalArgumentException ex) {
+            return ResponseEntity.badRequest().body(Map.of("error", ex.getMessage()));
+        }
     }
 
     /**
@@ -272,14 +291,18 @@ public class TrackerController {
     }
 
     /**
-     * Queues a background LeetCode contest fetch for an uploaded job and returns the task ID immediately.
+     * Queues a background LeetCode single- or multi-contest fetch for an uploaded job.
      */
     @PostMapping("/jobs/{jobId}/leetcode/contest")
     public ResponseEntity<?> startLeetCodeContestFetch(
             @PathVariable String jobId,
             @RequestBody LeetCodeContestFetchRequest body
     ) {
-        if (body == null || body.contestTitle() == null || body.contestTitle().isBlank()) {
+        if (body == null) {
+            return ResponseEntity.badRequest().body(Map.of("error", "Please select a valid LeetCode contest."));
+        }
+        boolean hasList = body.contests() != null && !body.contests().isEmpty();
+        if (!hasList && (body.contestTitle() == null || body.contestTitle().isBlank())) {
             return ResponseEntity.badRequest().body(Map.of("error", "Please select a valid LeetCode contest."));
         }
 
@@ -290,9 +313,6 @@ public class TrackerController {
             );
         }
 
-        String contestDate = body.contestDate() != null ? body.contestDate().trim() : "";
-        String contestTitle = body.contestTitle().trim();
-
         jobStorageService.touchJob(jobId);
         ParseResult lcParsed = excelParserService.parse(
                 jobId,
@@ -301,16 +321,28 @@ public class TrackerController {
                 List.of("LeetCode")
         );
 
-        String titleSlug = body.titleSlug() != null ? body.titleSlug().trim() : "";
-        FetchTaskStatus status = platformQueueService.enqueueLeetCodeContest(
-                jobId,
-                contestDate,
-                titleSlug,
-                contestTitle,
-                body.startTimeSeconds(),
-                lcParsed.students()
-        );
-        return ResponseEntity.status(HttpStatus.ACCEPTED).body(status);
+        try {
+            if (hasList) {
+                FetchTaskStatus status = platformQueueService.enqueueMultiContest(
+                        jobId, "LeetCode", body.contests(), lcParsed.students()
+                );
+                return ResponseEntity.status(HttpStatus.ACCEPTED).body(status);
+            }
+            String contestDate = body.contestDate() != null ? body.contestDate().trim() : "";
+            String contestTitle = body.contestTitle().trim();
+            String titleSlug = body.titleSlug() != null ? body.titleSlug().trim() : "";
+            FetchTaskStatus status = platformQueueService.enqueueLeetCodeContest(
+                    jobId,
+                    contestDate,
+                    titleSlug,
+                    contestTitle,
+                    body.startTimeSeconds(),
+                    lcParsed.students()
+            );
+            return ResponseEntity.status(HttpStatus.ACCEPTED).body(status);
+        } catch (IllegalArgumentException ex) {
+            return ResponseEntity.badRequest().body(Map.of("error", ex.getMessage()));
+        }
     }
 
     /**
@@ -334,16 +366,20 @@ public class TrackerController {
     }
 
     /**
-     * Queues a background CodeChef contest fetch for an uploaded job and returns the task ID immediately.
+     * Queues a background CodeChef single- or multi-contest fetch for an uploaded job.
      */
     @PostMapping("/jobs/{jobId}/codechef/contest")
     public ResponseEntity<?> startCodeChefContestFetch(
             @PathVariable String jobId,
             @RequestBody CodeChefContestFetchRequest body
     ) {
-        boolean hasCode = body != null && body.contestCode() != null && !body.contestCode().isBlank();
-        boolean hasName = body != null && body.contestName() != null && !body.contestName().isBlank();
-        if (!hasCode && !hasName) {
+        if (body == null) {
+            return ResponseEntity.badRequest().body(Map.of("error", "Please select a valid CodeChef contest."));
+        }
+        boolean hasList = body.contests() != null && !body.contests().isEmpty();
+        boolean hasCode = body.contestCode() != null && !body.contestCode().isBlank();
+        boolean hasName = body.contestName() != null && !body.contestName().isBlank();
+        if (!hasList && !hasCode && !hasName) {
             return ResponseEntity.badRequest().body(Map.of("error", "Please select a valid CodeChef contest."));
         }
 
@@ -354,10 +390,6 @@ public class TrackerController {
             );
         }
 
-        String contestCode = hasCode ? body.contestCode().trim() : "";
-        String contestName = hasName ? body.contestName().trim() : contestCode;
-        String contestDate = body.contestDate() != null ? body.contestDate().trim() : "";
-
         jobStorageService.touchJob(jobId);
         ParseResult ccParsed = excelParserService.parse(
                 jobId,
@@ -366,14 +398,128 @@ public class TrackerController {
                 List.of("CodeChef")
         );
 
-        FetchTaskStatus status = platformQueueService.enqueueCodeChefContest(
-                jobId,
-                contestDate,
-                contestCode,
-                contestName,
-                ccParsed.students()
-        );
-        return ResponseEntity.status(HttpStatus.ACCEPTED).body(status);
+        try {
+            if (hasList) {
+                FetchTaskStatus status = platformQueueService.enqueueMultiContest(
+                        jobId, "CodeChef", body.contests(), ccParsed.students()
+                );
+                return ResponseEntity.status(HttpStatus.ACCEPTED).body(status);
+            }
+            String contestCode = hasCode ? body.contestCode().trim() : "";
+            String contestName = hasName ? body.contestName().trim() : contestCode;
+            String contestDate = body.contestDate() != null ? body.contestDate().trim() : "";
+
+            FetchTaskStatus status = platformQueueService.enqueueCodeChefContest(
+                    jobId,
+                    contestDate,
+                    contestCode,
+                    contestName,
+                    ccParsed.students()
+            );
+            return ResponseEntity.status(HttpStatus.ACCEPTED).body(status);
+        } catch (IllegalArgumentException ex) {
+            return ResponseEntity.badRequest().body(Map.of("error", ex.getMessage()));
+        }
+    }
+
+    /**
+     * Starts parallel multi-contest fetch tasks (one task per platform) in a single run.
+     */
+    @PostMapping("/jobs/{jobId}/contests")
+    public ResponseEntity<?> startMultiPlatformContests(
+            @PathVariable String jobId,
+            @RequestBody MultiContestFetchRequest body
+    ) {
+        if (body == null || body.contests() == null || body.contests().isEmpty()) {
+            return ResponseEntity.badRequest().body(Map.of("error", "Please select at least one contest."));
+        }
+
+        Path inputFile = jobStorageService.getInputFile(jobId);
+        if (inputFile == null) {
+            return ResponseEntity.status(HttpStatus.NOT_FOUND).body(
+                    Map.of("error", "Upload session expired or not found. Please upload your .xlsx file again.")
+            );
+        }
+
+        Map<String, Map<String, ContestSelection>> grouped = new LinkedHashMap<>();
+        int totalUnique = 0;
+        for (ContestSelection item : body.contests()) {
+            if (item == null || item.platform() == null || item.platform().isBlank()) {
+                continue;
+            }
+            String canonical = ExcelParserService.SUPPORTED_PLATFORMS.stream()
+                    .filter(p -> p.equalsIgnoreCase(item.platform().trim()))
+                    .findFirst()
+                    .orElse(null);
+            if (canonical == null) {
+                return ResponseEntity.badRequest().body(
+                        Map.of("error", "Unsupported platform: " + item.platform())
+                );
+            }
+            Map<String, ContestSelection> perPlatform = grouped.computeIfAbsent(canonical, ignored -> new LinkedHashMap<>());
+            String key = item.contestKey();
+            if (!perPlatform.containsKey(key)) {
+                perPlatform.put(key, new ContestSelection(
+                        canonical,
+                        item.contestCode(),
+                        item.contestTitle(),
+                        item.contestDate(),
+                        item.startTimeSeconds(),
+                        item.endTimeSeconds(),
+                        item.startIst(),
+                        item.endIst()
+                ));
+                totalUnique++;
+            }
+        }
+
+        if (grouped.isEmpty() || totalUnique == 0) {
+            return ResponseEntity.badRequest().body(Map.of("error", "Please select at least one valid contest."));
+        }
+
+        for (Map.Entry<String, Map<String, ContestSelection>> entry : grouped.entrySet()) {
+            if (entry.getValue().size() > PlatformQueueService.MAX_CONTESTS_PER_PLATFORM) {
+                return ResponseEntity.badRequest().body(Map.of(
+                        "error",
+                        "Too many contests for " + entry.getKey()
+                                + " (maximum " + PlatformQueueService.MAX_CONTESTS_PER_PLATFORM + " per platform)."
+                ));
+            }
+        }
+        if (totalUnique > PlatformQueueService.MAX_TOTAL_CONTESTS) {
+            return ResponseEntity.badRequest().body(Map.of(
+                    "error",
+                    "Too many contests selected (" + totalUnique
+                            + "). Maximum is " + PlatformQueueService.MAX_TOTAL_CONTESTS + " contests in total."
+            ));
+        }
+
+        jobStorageService.touchJob(jobId);
+        Map<String, FetchTaskStatus> startedTasks = new LinkedHashMap<>();
+        try {
+            for (String platform : ExcelParserService.SUPPORTED_PLATFORMS) {
+                Map<String, ContestSelection> selections = grouped.get(platform);
+                if (selections == null || selections.isEmpty()) {
+                    continue;
+                }
+                ParseResult parsed = excelParserService.parse(
+                        jobId,
+                        inputFile.getFileName().toString(),
+                        inputFile,
+                        List.of(platform)
+                );
+                FetchTaskStatus task = platformQueueService.enqueueMultiContest(
+                        jobId,
+                        platform,
+                        new ArrayList<>(selections.values()),
+                        parsed.students()
+                );
+                startedTasks.put(platform, task);
+            }
+            return ResponseEntity.status(HttpStatus.ACCEPTED).body(Map.of("tasks", startedTasks));
+        } catch (IllegalArgumentException ex) {
+            return ResponseEntity.badRequest().body(Map.of("error", ex.getMessage()));
+        }
     }
 
     /**
@@ -390,12 +536,109 @@ public class TrackerController {
     }
 
     /**
-     * Writes completed results to the first empty column(s), streams the updated .xlsx, and deletes temp files.
+     * Reports contest headers in a completed task that already exist on the uploaded workbook sheet.
+     */
+    @GetMapping("/jobs/{jobId}/download/{taskId}/duplicates")
+    public ResponseEntity<?> checkDownloadDuplicates(
+            @PathVariable String jobId,
+            @PathVariable String taskId
+    ) throws IOException {
+        Path inputFile = jobStorageService.getInputFile(jobId);
+        if (inputFile == null) {
+            return ResponseEntity.status(HttpStatus.NOT_FOUND)
+                    .body(Map.of("error", "Upload session expired or already deleted. Please upload your .xlsx file again."));
+        }
+        FetchTaskStatus task = platformQueueService.getProgress(taskId);
+        if (task == null || !jobId.equals(task.jobId())) {
+            return ResponseEntity.status(HttpStatus.NOT_FOUND)
+                    .body(Map.of("error", "Result task not found or expired."));
+        }
+        if (!"COMPLETED".equals(task.status())) {
+            return ResponseEntity.status(HttpStatus.CONFLICT)
+                    .body(Map.of("error", "Results are not ready yet. Please wait until fetching completes."));
+        }
+        String targetPlatform = task.platform() != null && !task.platform().isBlank()
+                ? task.platform()
+                : "Codeforces";
+        List<ExcelWriterService.DuplicateHeaderInfo> duplicates =
+                excelWriterService.findDuplicateContests(inputFile, targetPlatform, task);
+        return ResponseEntity.ok(Map.of("duplicates", duplicates));
+    }
+
+    /**
+     * Reports contest headers across multiple completed platform tasks that already exist in the workbook.
+     */
+    @GetMapping("/jobs/{jobId}/download-all/duplicates")
+    public ResponseEntity<?> checkDownloadAllDuplicates(
+            @PathVariable String jobId,
+            @RequestParam("taskIds") List<String> taskIds
+    ) throws IOException {
+        Path inputFile = jobStorageService.getInputFile(jobId);
+        if (inputFile == null) {
+            return ResponseEntity.status(HttpStatus.NOT_FOUND)
+                    .body(Map.of("error", "Upload session expired or already deleted. Please upload your .xlsx file again."));
+        }
+        List<ExcelWriterService.PlatformTaskPair> pairs = resolveCompletedTaskPairs(jobId, taskIds);
+        if (pairs.isEmpty()) {
+            return ResponseEntity.badRequest()
+                    .body(Map.of("error", "No completed tasks found for download."));
+        }
+        List<ExcelWriterService.DuplicateHeaderInfo> duplicates =
+                excelWriterService.findDuplicateContestsAcrossTasks(inputFile, pairs);
+        return ResponseEntity.ok(Map.of("duplicates", duplicates));
+    }
+
+    /**
+     * Writes completed results for multiple platforms into one workbook, streams it, and deletes temp files.
+     */
+    @GetMapping("/jobs/{jobId}/download-all")
+    public ResponseEntity<?> downloadAllPlatformsExcel(
+            @PathVariable String jobId,
+            @RequestParam("taskIds") List<String> taskIds,
+            @RequestParam(value = "duplicateAction", defaultValue = "skip") String duplicateAction,
+            @RequestParam(value = "filename", required = false) String filename
+    ) throws IOException {
+        Path inputFile = jobStorageService.getInputFile(jobId);
+        if (inputFile == null) {
+            return ResponseEntity.status(HttpStatus.NOT_FOUND)
+                    .body(Map.of("error", "Upload session expired or already deleted. Please upload your .xlsx file again."));
+        }
+        List<ExcelWriterService.PlatformTaskPair> pairs = resolveCompletedTaskPairs(jobId, taskIds);
+        if (pairs.isEmpty()) {
+            return ResponseEntity.status(HttpStatus.CONFLICT)
+                    .body(Map.of("error", "Results are not ready yet. Please wait until fetching completes."));
+        }
+
+        String action = "overwrite".equalsIgnoreCase(duplicateAction) ? "overwrite" : "skip";
+        ExcelWriterService.WriteOutcome outcome =
+                excelWriterService.writeMultipleTasksWithReport(inputFile, pairs, action);
+
+        platformQueueService.removeTasksForJob(jobId);
+        rankingService.removeTasksForJob(jobId);
+        jobStorageService.deleteJob(jobId);
+
+        String downloadName = buildUpdatedFilename(filename, "_updated.xlsx");
+        ResponseEntity.BodyBuilder builder = ResponseEntity.ok()
+                .header(HttpHeaders.CONTENT_DISPOSITION, "attachment; filename=\"" + downloadName + "\"")
+                .contentType(MediaType.parseMediaType(
+                        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+                ));
+        if (!outcome.skippedContests().isEmpty()) {
+            builder.header("X-Skipped-Contests", String.join(" | ", outcome.skippedContests()));
+            builder.header("X-Skipped-Count", String.valueOf(outcome.skippedContests().size()));
+        }
+        return builder.body(outcome.bytes());
+    }
+
+    /**
+     * Writes completed results to the first empty column(s), streams the updated .xlsx, and cleans up temp files.
+     * For multi-platform runs, sibling platforms remain downloadable until the last platform is downloaded.
      */
     @GetMapping("/jobs/{jobId}/download/{taskId}")
     public ResponseEntity<?> downloadUpdatedExcel(
             @PathVariable String jobId,
             @PathVariable String taskId,
+            @RequestParam(value = "duplicateAction", defaultValue = "skip") String duplicateAction,
             @RequestParam(value = "filename", required = false) String filename
     ) throws IOException {
         Path inputFile = jobStorageService.getInputFile(jobId);
@@ -417,19 +660,52 @@ public class TrackerController {
         String targetPlatform = task.platform() != null && !task.platform().isBlank()
                 ? task.platform()
                 : "Codeforces";
-        byte[] updatedBytes = excelWriterService.writeResults(inputFile, targetPlatform, task);
+        String action = "overwrite".equalsIgnoreCase(duplicateAction) ? "overwrite" : "skip";
+        ExcelWriterService.WriteOutcome outcome =
+                excelWriterService.writeResultsWithReport(inputFile, targetPlatform, task, action);
 
-        platformQueueService.removeTasksForJob(jobId);
-        rankingService.removeTasksForJob(jobId);
-        jobStorageService.deleteJob(jobId);
+        boolean hasOthers = platformQueueService.hasOtherPlatformTasks(jobId, targetPlatform);
+        platformQueueService.removeTasksForJobAndPlatform(jobId, targetPlatform);
+        if (!hasOthers) {
+            platformQueueService.removeTasksForJob(jobId);
+            rankingService.removeTasksForJob(jobId);
+            jobStorageService.deleteJob(jobId);
+        }
 
         String downloadName = buildUpdatedFilename(filename, "_updated.xlsx");
-        return ResponseEntity.ok()
+        ResponseEntity.BodyBuilder builder = ResponseEntity.ok()
                 .header(HttpHeaders.CONTENT_DISPOSITION, "attachment; filename=\"" + downloadName + "\"")
+                .header("X-Job-Deleted", hasOthers ? "false" : "true")
                 .contentType(MediaType.parseMediaType(
                         "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
-                ))
-                .body(updatedBytes);
+                ));
+        if (!outcome.skippedContests().isEmpty()) {
+            builder.header("X-Skipped-Contests", String.join(" | ", outcome.skippedContests()));
+            builder.header("X-Skipped-Count", String.valueOf(outcome.skippedContests().size()));
+        }
+        return builder.body(outcome.bytes());
+    }
+
+    private List<ExcelWriterService.PlatformTaskPair> resolveCompletedTaskPairs(String jobId, List<String> taskIds) {
+        List<ExcelWriterService.PlatformTaskPair> pairs = new ArrayList<>();
+        if (taskIds == null) {
+            return pairs;
+        }
+        Set<String> seenPlatforms = new LinkedHashSet<>();
+        for (String rawId : taskIds) {
+            if (rawId == null || rawId.isBlank()) {
+                continue;
+            }
+            FetchTaskStatus task = platformQueueService.getProgress(rawId.trim());
+            if (task == null || !jobId.equals(task.jobId()) || !"COMPLETED".equals(task.status())) {
+                continue;
+            }
+            String platform = task.platform() != null && !task.platform().isBlank() ? task.platform() : "Codeforces";
+            if (seenPlatforms.add(platform)) {
+                pairs.add(new ExcelWriterService.PlatformTaskPair(platform, task));
+            }
+        }
+        return pairs;
     }
 
     private String buildUpdatedFilename(String rawFilename, String suffix) {

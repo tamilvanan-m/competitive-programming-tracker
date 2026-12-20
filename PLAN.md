@@ -12,7 +12,7 @@ Build a simple, public web application where anyone (such as college staff) can 
 - **Excel Handling:** Apache POI (`org.apache.poi:poi-ooxml`)
 - **HTTP & JSON:** Java `HttpClient` + Jackson (`ObjectMapper`, built into Spring Boot)
 - **Timezone:** `java.time.ZoneId.of("Asia/Kolkata")` (IST = UTC+5:30)
-- **Frontend:** Simple HTML, CSS, and vanilla JavaScript (including `fetch()` polling for the live progress bar)
+- **Frontend:** React (Vite + Tailwind CSS) built into `src/main/resources/static/`, using `fetch()` polling for live progress bars (Light mode default + Dark mode toggle).
 - **Storage & Privacy:** No database for student data. Each upload gets an isolated temporary folder (`temp-jobs/<jobId>/`) that is deleted right after download/processing (plus automatic expiry cleanup).
 - **Interview Readiness:** Every class will be kept simple, single-purpose, and clearly explained after each phase so you can explain the design in interviews.
 
@@ -47,9 +47,10 @@ An `.xlsx` file containing one sheet per platform:
 
 ## 5. Core Rules & Security Limits
 1. **Excel Writing Rules:**
-   - Write new results into the **first empty column from left to right**.
-   - Put the **date and feature name in the header** (for Contest: two side-by-side columns, e.g., `2026-12-10 Contest - Attended` and `2026-12-10 Contest - Solved`).
-   - **Never overwrite** existing columns or old data.
+   - Write new results into the **first empty column(s) from left to right**.
+   - Put the **date and feature name in the header** (for Contest: two side-by-side columns per contest ordered by start time: `<DD-MM-YYYY> <Contest name> - Attended` and `<DD-MM-YYYY> <Contest name> - Solved`).
+   - Shorten very long contest headers (60-char cap with `…`) and store the **full untruncated header** in an Apache POI cell comment.
+   - **Never overwrite** existing columns or old data. If a contest column with the same header already exists, prompt the user before overwriting and **skip by default** (returning `X-Skipped-Contests`).
 2. **Counting, Timezone & Error Rules:**
    - Convert all submission and contest timestamps to **IST (`Asia/Kolkata`, UTC+5:30)**.
    - Count each solved problem **only once** within the selected date or date range.
@@ -134,7 +135,35 @@ An `.xlsx` file containing one sheet per platform:
 1. **Matching & Mismatches:** Register number is the unique key across sheets; column mismatches or name mismatches for the same register number show a clear message.
 2. **Limits:** Max file size = **2 MB**, max rows = **200 students per sheet** (600 total), max **5 uploads per minute per IP** (progress checks are not limited).
 3. **Queue & Progress:** Platform fetches run in a background queue respecting each platform's rate limits, with a live progress bar so long runs never time out.
-4. **Contest mode:** Live official participation counts as `Attended = Yes` (not virtual/practice). If multiple contests occur on the same date, user picks one from a dropdown.
+4. **Contest mode:** Live official participation counts as `Attended = Yes` (not virtual/practice). Supports **multiple contests per platform**, each platform with its own IST date search and persistent removable selection chips (checkbox list, auto-ticking when 1 contest is found). Limits: **max 10 contests per platform**, **max 20 total** across all platforms.
+   - **Per-student single-fetch optimization:** Inside a platform task, each student is fetched once across all selected contests (CF `user.status` paginated to oldest contest start, LC single `USER_CONTEST_AND_RECENT_QUERY` with post-end 20-submission fallback, CC single profile HTML via per-run cache with 24h `Pending` rule).
+   - **Per-`(student, contest)` retry & results:** Results are stored per student per contest (`resultsByContest`), so a failure on one contest never erases another. Retry re-runs only failed `(student, contest)` pairs and merges them back into existing results.
+   - **Multi-platform downloads:** Users can download one combined `.xlsx` across all completed platforms (`/api/jobs/{jobId}/download-all`, deleting temp files immediately) or download individual platform workbooks (keeping sibling platform tasks alive until the last platform is downloaded).
 5. **Date / Date Range:** Counts all unique solved problems (both practice and contest) in that IST window.
 6. **Errors & Excel Writes:** Missing/incomplete data always writes `Error` (never `0` or `No`). Results always go into the first empty column(s) from left to right and never overwrite old data.
 7. **Ranking by Problems Solved:** Supports choosing between *All-time solved* or *Solved in a date range* (where supported by the platform).
+
+---
+
+## 8. Multi-Contest Per Platform Update
+- **Models:** Added `ContestSelection` and `MultiContestFetchRequest`; extended `ContestFetchRequest`, `LeetCodeContestFetchRequest`, `CodeChefContestFetchRequest`, and `FetchTaskStatus` (`contests`, `contestsProcessed`, `contestsTotal`, `resultsByContest`) while keeping single-contest payloads backwards-compatible.
+- **Endpoints:**
+  - `POST /api/jobs/{jobId}/contests` — validates limits (max 10/platform, max 20 total), parses each selected platform once, and starts one parallel queue task per platform.
+  - `POST /api/jobs/{jobId}/{codeforces|leetcode|codechef}/contest` — accepts optional `contests` list or legacy single-contest fields.
+  - `GET /api/jobs/{jobId}/download/{taskId}/duplicates` & `GET /api/jobs/{jobId}/download-all/duplicates` — detects existing matching headers before download.
+  - `GET /api/jobs/{jobId}/download/{taskId}` & `GET /api/jobs/{jobId}/download-all` — supports `duplicateAction=skip|overwrite` (default `skip`) and returns `X-Skipped-Contests`.
+- **UI (3-step React flow):**
+  - **Upload & Setup:** Upload `.xlsx`, select platforms, pick feature (`Contest`, `Particular Date`, `Date Range`, or `Ranking`), and configure mode parameters (including independent collapsible blocks per selected platform inside the scrollable contest box: `Selected contests: N`, own IST date + `Find`, checkbox list, persistent removable chips).
+  - **Preview & Fetch Progress:** Displays student preview table, grouped selected contest/feature summary, live per-student `Done / Blocked / Remaining` progress bars, `"X of Y contests processed"`, and retryable failure counts.
+  - **Results:** Single page with two mutually exclusive modes decided by the feature selected in Step 1:
+    - **Contest / Particular Date / Date Range:** Keeps the standard Results layout (platform tabs → contest sub-tabs, `.filter-chip` status filters `All` / `Success` / `Blocked` / `Check username` / `Incomplete`, table with `Pending` styled amber/info, Retry Failed, Download Excel, and duplicate-header confirmation dialog).
+    - **Ranking (`Batch Ranking`):** Replaces Results with the ranking layout: header with Download Excel, conditional partial warning banner (`data-component-id="banner-with-action"`, shown **only** when a platform has failed students, listing platform + failed count and offering retry / Fetch Progress), `Rating` (`#tab-rating` / `#panel-rating`) and `Problems Solved` (`#tab-solved` / `#panel-solved`) ARIA tabs with arrow-key navigation, selected platform columns only (1, 2, or 3), failed cells always marked `Incomplete` (never `0`), group maximum ratings, and scoring note.
+
+---
+
+## 9. Separate Ranking Screen Removal Update
+- **Navigation:** Removed the separate `"Ranking"` step from the top desktop and mobile workflow bars in `WorkflowHeader.jsx`. The top bar now has exactly 3 steps: `Upload & Setup`, `Preview & Fetch Progress`, `Results`.
+- **Route / Component cleanup:** Deleted `frontend/src/components/RankingLeaderboardView.jsx`, removed the `"ranking"` step state from `App.jsx`, removed `"Go to Ranking"` from `ResultsOverviewView.jsx`, and updated `PreviewProgressView.jsx` so completing a Ranking run navigates to `Results` (`View Results`).
+- **Results mode isolation:** `ResultsOverviewView.jsx` renders **only** `<RankingResultsSection />` when `resultsMode === "ranking"` and **only** the contest/date results layout otherwise — the inactive mode is never left hidden in the DOM.
+- **No backend changes:** All existing Spring Boot APIs, ranking calculations, retry endpoints, and download endpoints remain unchanged.
+- **Height / layout fix:** Body height follows content (`min-h-screen` app shell, no fixed `min-h-[1024px]` gap at the bottom).

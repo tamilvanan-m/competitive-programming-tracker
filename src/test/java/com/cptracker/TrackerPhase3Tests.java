@@ -149,8 +149,8 @@ class TrackerPhase3Tests {
         try (XSSFWorkbook wb = new XSSFWorkbook(new ByteArrayInputStream(afterFirstRun))) {
             Sheet sheet = wb.getSheet("Codeforces");
             DataFormatter fmt = new DataFormatter();
-            assertEquals("2026-08-04 Demo Round 1 - Attended", fmt.formatCellValue(sheet.getRow(0).getCell(3)));
-            assertEquals("2026-08-04 Demo Round 1 - Solved", fmt.formatCellValue(sheet.getRow(0).getCell(4)));
+            assertEquals("04-08-2026 Demo Round 1 - Attended", fmt.formatCellValue(sheet.getRow(0).getCell(3)));
+            assertEquals("04-08-2026 Demo Round 1 - Solved", fmt.formatCellValue(sheet.getRow(0).getCell(4)));
 
             assertEquals("Yes", fmt.formatCellValue(sheet.getRow(1).getCell(3)));
             assertEquals("2", fmt.formatCellValue(sheet.getRow(1).getCell(4)));
@@ -178,8 +178,8 @@ class TrackerPhase3Tests {
             assertEquals("2", fmt.formatCellValue(sheet.getRow(1).getCell(4)));
 
             // New columns appended at 5 and 6
-            assertEquals("2026-08-05 Demo Round 2 - Attended", fmt.formatCellValue(sheet.getRow(0).getCell(5)));
-            assertEquals("2026-08-05 Demo Round 2 - Solved", fmt.formatCellValue(sheet.getRow(0).getCell(6)));
+            assertEquals("05-08-2026 Demo Round 2 - Attended", fmt.formatCellValue(sheet.getRow(0).getCell(5)));
+            assertEquals("05-08-2026 Demo Round 2 - Solved", fmt.formatCellValue(sheet.getRow(0).getCell(6)));
             assertEquals("Yes", fmt.formatCellValue(sheet.getRow(1).getCell(5)));
             assertEquals("1", fmt.formatCellValue(sheet.getRow(1).getCell(6)));
             assertEquals("No", fmt.formatCellValue(sheet.getRow(2).getCell(5)));
@@ -238,7 +238,7 @@ class TrackerPhase3Tests {
             assertEquals("", fmt.formatCellValue(sheet.getRow(3).getCell(7)));
 
             // New merged contest header in H1:I1 (cols 7..8) and values in row 2
-            assertTrue(fmt.formatCellValue(sheet.getRow(0).getCell(7)).contains("04.08.2026"));
+            assertTrue(fmt.formatCellValue(sheet.getRow(0).getCell(7)).contains("04-08-2026"));
             assertEquals("ATTENDED\nYES / NO", fmt.formatCellValue(sheet.getRow(1).getCell(7)));
             assertEquals("NO OF\nPROBLEMS\nSOLVED", fmt.formatCellValue(sheet.getRow(1).getCell(8)));
             assertEquals("Yes", fmt.formatCellValue(sheet.getRow(2).getCell(7)));

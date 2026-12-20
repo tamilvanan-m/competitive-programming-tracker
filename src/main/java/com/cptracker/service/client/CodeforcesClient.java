@@ -3,6 +3,7 @@ package com.cptracker.service.client;
 import com.cptracker.config.TrackerProperties;
 import com.cptracker.model.CellStatus;
 import com.cptracker.model.CodeforcesContest;
+import com.cptracker.model.ContestSelection;
 import com.cptracker.model.ContestStudentResult;
 import com.cptracker.model.StudentPlatformStats;
 import com.fasterxml.jackson.databind.JsonNode;
@@ -23,9 +24,12 @@ import java.time.ZoneId;
 import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
 import java.util.Comparator;
+import java.util.HashMap;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.Set;
 import java.util.regex.Pattern;
 
@@ -85,6 +89,196 @@ public class CodeforcesClient {
 
         matching.sort(Comparator.comparingLong(CodeforcesContest::startTimeSeconds));
         return matching;
+    }
+
+    /**
+     * Fetches one student's Codeforces submissions once and evaluates every selected contest from them.
+     */
+    public Map<String, ContestStudentResult> fetchContestsForStudent(
+            List<ContestSelection> contests,
+            String registerNumber,
+            String studentName,
+            String rawHandle
+    ) {
+        Map<String, ContestStudentResult> out = new LinkedHashMap<>();
+        if (contests == null || contests.isEmpty()) {
+            return out;
+        }
+
+        String handle = rawHandle == null ? "" : rawHandle.trim();
+        if (handle.isEmpty()) {
+            for (ContestSelection c : contests) {
+                out.put(c.contestKey(), ContestStudentResult.error(
+                        registerNumber, studentName, "",
+                        CellStatus.INVALID_USER, "Check username in Excel", "Missing Codeforces handle"
+                ));
+            }
+            return out;
+        }
+        if (!VALID_HANDLE.matcher(handle).matches()) {
+            for (ContestSelection c : contests) {
+                out.put(c.contestKey(), ContestStudentResult.error(
+                        registerNumber, studentName, handle,
+                        CellStatus.INVALID_USER, "Check username in Excel", "Invalid Codeforces handle format"
+                ));
+            }
+            return out;
+        }
+
+        Set<Long> targetContestIds = new HashSet<>();
+        long minStartEpoch = Long.MAX_VALUE;
+        for (ContestSelection c : contests) {
+            long cid = parseContestId(c.contestCode());
+            if (cid > 0) {
+                targetContestIds.add(cid);
+            }
+            if (c.startTimeSeconds() > 0) {
+                minStartEpoch = Math.min(minStartEpoch, c.startTimeSeconds());
+            } else {
+                minStartEpoch = 0L;
+            }
+        }
+        if (minStartEpoch == Long.MAX_VALUE) {
+            minStartEpoch = 0L;
+        }
+
+        try {
+            String encodedHandle = URLEncoder.encode(handle, StandardCharsets.UTF_8);
+            Set<Long> attendedLiveIds = new HashSet<>();
+            Map<Long, Set<String>> solvedByContestId = new HashMap<>();
+            long oldestSeenEpoch = Long.MAX_VALUE;
+            boolean reachedBeforeMin = false;
+            boolean hitPageCap = false;
+
+            for (int page = 0; page < MAX_USER_STATUS_PAGES; page++) {
+                int from = page * USER_STATUS_PAGE_SIZE + 1;
+                String url = baseUrl() + "/user.status?handle=" + encodedHandle
+                        + "&from=" + from + "&count=" + USER_STATUS_PAGE_SIZE;
+
+                JsonNode root = getJsonWithRetry(url);
+                String status = root.path("status").asText("");
+                if (!"OK".equalsIgnoreCase(status)) {
+                    String comment = root.path("comment").asText("Unknown Codeforces API error");
+                    CellStatus errStatus = classifyApiComment(comment);
+                    String cleanNote = errStatus == CellStatus.INVALID_USER ? "Handle not found on Codeforces" : comment;
+                    for (ContestSelection c : contests) {
+                        out.put(c.contestKey(), ContestStudentResult.error(
+                                registerNumber, studentName, handle, errStatus, hintFor(errStatus), cleanNote
+                        ));
+                    }
+                    return out;
+                }
+
+                JsonNode submissions = root.path("result");
+                if (!submissions.isArray()) {
+                    for (ContestSelection c : contests) {
+                        out.put(c.contestKey(), ContestStudentResult.error(
+                                registerNumber, studentName, handle,
+                                CellStatus.INCOMPLETE, hintFor(CellStatus.INCOMPLETE), "Incomplete response from Codeforces"
+                        ));
+                    }
+                    return out;
+                }
+
+                for (JsonNode sub : submissions) {
+                    long createdAt = sub.path("creationTimeSeconds").asLong(-1);
+                    if (createdAt > 0) {
+                        oldestSeenEpoch = Math.min(oldestSeenEpoch, createdAt);
+                    }
+                    long subContestId = sub.path("contestId").asLong(-1);
+                    if (subContestId <= 0) {
+                        subContestId = sub.path("problem").path("contestId").asLong(-1);
+                    }
+                    if (targetContestIds.contains(subContestId)) {
+                        String participantType = sub.path("author").path("participantType").asText("");
+                        if (LIVE_PARTICIPANT_TYPES.contains(participantType)) {
+                            attendedLiveIds.add(subContestId);
+                            if ("OK".equalsIgnoreCase(sub.path("verdict").asText(""))) {
+                                solvedByContestId
+                                        .computeIfAbsent(subContestId, ignored -> new HashSet<>())
+                                        .add(buildProblemKey(sub.path("problem")));
+                            }
+                        }
+                    }
+                    if (minStartEpoch > 0 && createdAt > 0 && createdAt < minStartEpoch) {
+                        reachedBeforeMin = true;
+                    }
+                }
+
+                if (submissions.size() < USER_STATUS_PAGE_SIZE || reachedBeforeMin) {
+                    break;
+                }
+                if (page == MAX_USER_STATUS_PAGES - 1) {
+                    hitPageCap = true;
+                }
+            }
+
+            for (ContestSelection c : contests) {
+                long cid = parseContestId(c.contestCode());
+                if (cid <= 0) {
+                    out.put(c.contestKey(), ContestStudentResult.error(
+                            registerNumber, studentName, handle,
+                            CellStatus.INCOMPLETE, "Invalid contest ID", "Invalid Codeforces contest ID"
+                    ));
+                    continue;
+                }
+                if (attendedLiveIds.contains(cid)) {
+                    int solvedCount = solvedByContestId.getOrDefault(cid, Set.of()).size();
+                    out.put(c.contestKey(), new ContestStudentResult(
+                            registerNumber, studentName, handle,
+                            "Yes", String.valueOf(solvedCount), "Live official participation"
+                    ));
+                } else if (hitPageCap && c.startTimeSeconds() > 0 && c.startTimeSeconds() < oldestSeenEpoch) {
+                    out.put(c.contestKey(), ContestStudentResult.error(
+                            registerNumber, studentName, handle,
+                            CellStatus.INCOMPLETE, "History limit reached",
+                            "Submission history truncated before contest start"
+                    ));
+                } else {
+                    out.put(c.contestKey(), new ContestStudentResult(
+                            registerNumber, studentName, handle,
+                            "No", "NA", "Did not participate live"
+                    ));
+                }
+            }
+            return out;
+        } catch (InterruptedException ex) {
+            Thread.currentThread().interrupt();
+            for (ContestSelection c : contests) {
+                out.put(c.contestKey(), ContestStudentResult.error(
+                        registerNumber, studentName, handle,
+                        CellStatus.TEMP_ERROR, hintFor(CellStatus.TEMP_ERROR), "Fetch interrupted"
+                ));
+            }
+            return out;
+        } catch (HttpBlockedException ex) {
+            for (ContestSelection c : contests) {
+                out.put(c.contestKey(), ContestStudentResult.error(
+                        registerNumber, studentName, handle,
+                        CellStatus.BLOCKED, hintFor(CellStatus.BLOCKED), ex.getMessage()
+                ));
+            }
+            return out;
+        } catch (Exception ex) {
+            for (ContestSelection c : contests) {
+                out.put(c.contestKey(), ContestStudentResult.error(
+                        registerNumber, studentName, handle,
+                        CellStatus.TEMP_ERROR, hintFor(CellStatus.TEMP_ERROR), "Failed to fetch from Codeforces"
+                ));
+            }
+            return out;
+        }
+    }
+
+    private long parseContestId(String raw) {
+        if (raw == null || raw.isBlank()) {
+            return -1L;
+        }
+        try {
+            return Long.parseLong(raw.trim());
+        } catch (NumberFormatException ex) {
+            return -1L;
+        }
     }
 
     /**

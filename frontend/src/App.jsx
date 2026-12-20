@@ -1,6 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { MotionConfig } from "framer-motion";
-import { ShieldCheck } from "lucide-react";
 import {
   checkDownloadAllDuplicates,
   checkDownloadDuplicates,
@@ -11,8 +10,10 @@ import {
   postJson,
   uploadWorkbook,
 } from "./api";
+import { HomeView } from "./components/HomeView";
 import { PreviewProgressView } from "./components/PreviewProgressView";
 import { ResultsOverviewView } from "./components/ResultsOverviewView";
+import { ServicesView } from "./components/ServicesView";
 import { UploadSetupView } from "./components/UploadSetupView";
 import { WorkflowHeader } from "./components/WorkflowHeader";
 import {
@@ -60,8 +61,8 @@ function sortContestSelections(list) {
 
 export default function App() {
   const [theme, setTheme] = useState(getInitialTheme);
-  const [activeStep, setActiveStep] = useState("upload"); // upload | preview-progress | results
-  const [selectedPlatforms, setSelectedPlatforms] = useState(ALL_PLATFORMS);
+  const [activeStep, setActiveStep] = useState("home"); // home | services | upload | preview-progress | results
+  const [selectedPlatforms, setSelectedPlatforms] = useState([]);
   const [selectedFeature, setSelectedFeature] = useState("contest"); // contest | particular-date | date-range | ranking
   const [activeRunType, setActiveRunType] = useState(null); // contest | particular-date | date-range | ranking
   const [resultsMode, setResultsMode] = useState("contest"); // contest | particular-date | date-range | ranking
@@ -84,7 +85,7 @@ export default function App() {
   const [contestLookupErrorByPlatform, setContestLookupErrorByPlatform] = useState({});
   const [contestLimitError, setContestLimitError] = useState("");
   const [contestError, setContestError] = useState("");
-  const [expandedPlatform, setExpandedPlatform] = useState(ALL_PLATFORMS[0]);
+  const [expandedPlatform, setExpandedPlatform] = useState("");
   const [contestTasks, setContestTasks] = useState({});
   const [contestRunningByPlatform, setContestRunningByPlatform] = useState({});
   const [contestDownloadingByPlatform, setContestDownloadingByPlatform] = useState({});
@@ -109,7 +110,7 @@ export default function App() {
   const [rangeDownloading, setRangeDownloading] = useState(false);
 
   // Ranking state
-  const [rankingPlatforms, setRankingPlatforms] = useState(ALL_PLATFORMS);
+  const [rankingPlatforms, setRankingPlatforms] = useState([]);
   const [rankingMetric, setRankingMetric] = useState("RATING");
   const [rankingStartDate, setRankingStartDate] = useState(() => shiftDateStr(getTodayIst(), -29));
   const [rankingEndDate, setRankingEndDate] = useState(getTodayIst);
@@ -249,6 +250,8 @@ export default function App() {
 
   const enabledSteps = useMemo(
     () => ({
+      home: true,
+      services: true,
       upload: true,
       "preview-progress": Boolean(preview),
       results: hasAnyFetchResult,
@@ -258,6 +261,8 @@ export default function App() {
 
   const runningSteps = useMemo(
     () => ({
+      home: false,
+      services: false,
       upload: uploading || reparsing,
       "preview-progress":
         Object.values(contestRunningByPlatform).some(Boolean) ||
@@ -406,10 +411,12 @@ export default function App() {
     setContestLookupErrorByPlatform({});
     setSearchingByPlatform({});
     setContestLimitError("");
-    setExpandedPlatform(ALL_PLATFORMS[0]);
+    setExpandedPlatform("");
     contestLookupSeqRef.current = {};
     setUploadError("");
-    setRankingPlatforms(selectedPlatforms);
+    setSelectedPlatforms([]);
+    setSelectedFeature("contest");
+    setRankingPlatforms([]);
     setActiveStep("upload");
   }
 
@@ -1184,19 +1191,32 @@ export default function App() {
           ? rangeError
           : rankingError;
 
+  function handleNavigate(step) {
+    setActiveStep(step);
+    window.scrollTo(0, 0);
+  }
+
   return (
     <MotionConfig reducedMotion="user">
-      <div className="min-h-screen w-full overflow-x-hidden bg-canvas text-ink flex flex-col">
+      <div className="min-h-screen w-full overflow-x-clip bg-canvas text-ink flex flex-col">
         <WorkflowHeader
           activeStep={activeStep}
-          onSelectStep={setActiveStep}
+          onSelectStep={handleNavigate}
           enabledSteps={enabledSteps}
           runningSteps={runningSteps}
           theme={theme}
           onToggleTheme={toggleTheme}
         />
 
-        <main className="mx-auto w-full max-w-7xl flex-1 px-4 py-6 md:px-6 md:py-7">
+        <main
+          className={
+            activeStep === "home" || activeStep === "services"
+              ? "w-full flex-1"
+              : "mx-auto w-full max-w-7xl flex-1 px-4 py-6 md:px-6 md:py-7"
+          }
+        >
+          {activeStep === "home" ? <HomeView onNavigate={handleNavigate} /> : null}
+          {activeStep === "services" ? <ServicesView onNavigate={handleNavigate} /> : null}
           {activeStep === "upload" ? (
             <UploadSetupView
               selectedPlatforms={selectedPlatforms}
@@ -1343,13 +1363,6 @@ export default function App() {
             />
           ) : null}
         </main>
-
-        <footer className="border-t border-outline-variant bg-card/60 py-3 text-center text-xs text-ink-subtle">
-          <div className="mx-auto flex max-w-7xl flex-wrap items-center justify-center gap-2 px-4">
-            <ShieldCheck className="h-3.5 w-3.5 text-success" aria-hidden="true" />
-            <span>Stateless &middot; No login &middot; No database &middot; Temp files auto-deleted on download or after 15 minutes</span>
-          </div>
-        </footer>
       </div>
     </MotionConfig>
   );

@@ -36,6 +36,7 @@ import {
   getTodayIst,
   shiftDateStr,
 } from "../constants";
+import { RequiredFormatModal } from "./RequiredFormatModal";
 import { PlatformBadge } from "./StatusChip";
 
 const FEATURE_ORDER = ["contest", "particular-date", "date-range", "ranking"];
@@ -93,6 +94,8 @@ export function UploadSetupView({
   onSelectCodeforcesOnly,
 }) {
   const [dragging, setDragging] = useState(false);
+  const [formatDialogOpen, setFormatDialogOpen] = useState(false);
+  const formatChipRef = useRef(null);
   const leftColRef = useRef(null);
   const [rightCardMaxHeight, setRightCardMaxHeight] = useState(null);
 
@@ -205,9 +208,6 @@ export function UploadSetupView({
             Import your student Excel sheet, choose the coding platforms to query, and select a tracking mode.
           </p>
         </div>
-        <span className="cp-pill font-mono text-[11px] shrink-0 self-start sm:self-auto">
-          .xlsx only &middot; max 2 MB &middot; 200 rows/sheet
-        </span>
       </section>
 
       {/* Main 2-Column Grid (normal document flow; left column caps right card height via ResizeObserver) */}
@@ -219,15 +219,27 @@ export function UploadSetupView({
             <header className="flex items-start justify-between gap-4">
               <div>
                 <h2 className="font-title text-lg font-semibold text-ink">1. Upload Excel (.xlsx)</h2>
-                <p className="mt-1 text-xs text-ink-muted">
-                  Separate sheets (<code className="rounded bg-surface-container px-1 py-0.5 font-mono text-[11px] text-ink">Codeforces</code>,{" "}
-                  <code className="rounded bg-surface-container px-1 py-0.5 font-mono text-[11px] text-ink">LeetCode</code>,{" "}
-                  <code className="rounded bg-surface-container px-1 py-0.5 font-mono text-[11px] text-ink">CodeChef</code>) or one sheet with{" "}
-                  <code className="rounded bg-surface-container px-1 py-0.5 font-mono text-[11px] text-ink">&lt;Platform&gt; ID</code> columns.
-                </p>
               </div>
               <FileUp className="h-5 w-5 shrink-0 text-primary" aria-hidden="true" />
             </header>
+
+            <div className="flex items-center justify-start">
+              <button
+                ref={formatChipRef}
+                type="button"
+                aria-haspopup="dialog"
+                aria-expanded={formatDialogOpen}
+                aria-controls="required-format-dialog"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  setFormatDialogOpen(true);
+                }}
+                className="inline-flex items-center gap-1.5 rounded-full border border-outline-variant bg-surface-low px-3 py-1 text-xs font-semibold text-primary transition-colors hover:border-primary hover:bg-primary-tint focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary"
+              >
+                <Info className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                <span>Required column format</span>
+              </button>
+            </div>
 
             {/* Dropzone */}
             <label
@@ -254,9 +266,6 @@ export function UploadSetupView({
               </span>
               <div>
                 <p className="text-sm font-semibold text-ink">Drop your .xlsx file here, or click to browse</p>
-                <p className="mt-1 text-xs text-ink-muted">
-                  Strict OOXML .xlsx up to {formatFileSize(MAX_FILE_SIZE_BYTES)} &middot; 5 uploads/min &middot; Auto-deleted on download
-                </p>
               </div>
               <input
                 id="excel-upload"
@@ -380,7 +389,6 @@ export function UploadSetupView({
                       >
                         {meta.description}
                       </p>
-                      <p className="mt-1 font-mono text-[11px] text-ink-subtle">{meta.pacing}</p>
                     </div>
                   </button>
                 );
@@ -927,11 +935,7 @@ export function UploadSetupView({
                   className="cp-btn-primary w-full sm:w-auto shrink-0"
                 >
                   <span>
-                    {isBusy
-                      ? "Uploading & Parsing..."
-                      : needsUpload
-                        ? "Upload & Continue to Preview & Progress"
-                        : "Continue to Preview & Progress"}
+                    {isBusy ? "Uploading & Parsing..." : "Continue to Preview & Progress"}
                   </span>
                   <ArrowRight className="h-4 w-4" aria-hidden="true" />
                 </button>
@@ -940,6 +944,12 @@ export function UploadSetupView({
           </article>
         </div>
       </div>
+
+      <RequiredFormatModal
+        open={formatDialogOpen}
+        onClose={() => setFormatDialogOpen(false)}
+        triggerRef={formatChipRef}
+      />
     </motion.div>
   );
 }

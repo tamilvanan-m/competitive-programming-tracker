@@ -220,3 +220,79 @@
 .cp-pill {
   @apply inline-flex items-center gap-1.5 rounded-full border border-outline-variant bg-surface-low px-3 py-1 text-xs font-medium text-ink-muted;
 }
+
+/* Required column format modal overlay & animation */
+@keyframes cpModalFadeIn {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+@keyframes cpModalScaleIn {
+  from {
+    opacity: 0;
+    transform: scale(0.96);
+  }
+  to {
+    opacity: 1;
+    transform: scale(1);
+  }
+}
+
+.cp-modal-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 50;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 1rem;
+  background-color: rgba(15, 23, 42, 0.5);
+  animation: cpModalFadeIn 150ms ease-out;
+}
+
+@supports ((-webkit-backdrop-filter: blur(6px)) or (backdrop-filter: blur(6px))) {
+  .cp-modal-overlay {
+    background-color: rgba(15, 23, 42, 0.35);
+    -webkit-backdrop-filter: blur(6px);
+    backdrop-filter: blur(6px);
+  }
+}
+
+.cp-modal-panel {
+  width: 92%;
+  max-width: 560px;
+  max-height: 85dvh;
+  animation: cpModalScaleIn 150ms cubic-bezier(0.2, 0, 0, 1);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .cp-modal-overlay,
+  .cp-modal-panel {
+    animation: none;
+  }
+}
+
+/* Reference Home & Services visual accents (light & dark compatible) */
+.cp-hero-glow {
+  background-image: radial-gradient(
+    60rem 30rem at 80% -10%,
+    rgb(var(--primary-tint) / 0.95),
+    transparent
+  );
+}
+
+.cp-elevated-card {
+  box-shadow:
+    0 1px 2px rgb(var(--text-primary) / 0.06),
+    0 12px 32px -16px rgb(var(--primary) / 0.28);
+}
+
+.dark .cp-elevated-card {
+  box-shadow:
+    0 1px 0 rgba(255, 255, 255, 0.04) inset,
+    0 16px 36px -14px rgba(0, 0, 0, 0.55);
+}

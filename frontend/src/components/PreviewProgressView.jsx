@@ -12,7 +12,7 @@ import {
   RefreshCw,
   Trash2,
 } from "lucide-react";
-import { RATE_LIMIT_INFO, getRetryableCount } from "../constants";
+import { getRetryableCount } from "../constants";
 import { ProgressCard } from "./ProgressCard";
 import { PlatformBadge } from "./StatusChip";
 
@@ -550,15 +550,6 @@ export function PreviewProgressView({
               {preview?.filename ? ` from ${preview.filename}` : ""}
             </p>
             <div className="flex flex-wrap items-center gap-3">
-              <span
-                className="font-mono text-[11px] text-ink-subtle"
-                title={RATE_LIMIT_INFO.map((r) => `${r.platform}: ${r.delay} (${r.detail})`).join("\n")}
-              >
-                Pacing:{" "}
-                {RATE_LIMIT_INFO.filter((r) => displayPlatforms.includes(r.platform))
-                  .map((r) => `${r.platform} ${r.delay.replace(" between requests", "").replace(" + up to ", "+")}`)
-                  .join(" · ")}
-              </span>
               {onClearSession ? (
                 <button
                   type="button"

@@ -754,7 +754,7 @@ public class TrackerController {
             if (selectedPlatforms.size() != 1 || !"Codeforces".equals(selectedPlatforms.get(0))) {
                 return ResponseEntity.badRequest().body(Map.of(
                         "error",
-                        "Date Range solved ranking is only supported for Codeforces. Select only Codeforces or choose Rating / All-time Solved."
+                        "Date Range solved ranking is only supported for Codeforces. Select only Codeforces or choose Rating / Problem Solved."
                 ));
             }
             if (body.startDate() == null || body.startDate().isBlank()) {

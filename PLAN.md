@@ -106,7 +106,7 @@ An `.xlsx` file containing one sheet per platform:
 
 ### Phase 5: Ranking (Per Platform & Combined)
 - Build `RankingService` and **Ranking** mode on the UI:
-  - Rank by **Rating** or **Problems Solved** (All-time or Date Range where supported).
+  - Rank by **Rating** or **Problem Solved** (or Date Range where supported).
   - View **per-platform** rankings and **Combined** ranking.
 - Match students across sheets by **Register Number**.
 - **Combined Rating Formula:**
@@ -141,7 +141,7 @@ An `.xlsx` file containing one sheet per platform:
    - **Multi-platform downloads:** Users can download one combined `.xlsx` across all completed platforms (`/api/jobs/{jobId}/download-all`, deleting temp files immediately) or download individual platform workbooks (keeping sibling platform tasks alive until the last platform is downloaded).
 5. **Date / Date Range:** Counts all unique solved problems (both practice and contest) in that IST window.
 6. **Errors & Excel Writes:** Missing/incomplete data always writes `Error` (never `0` or `No`). Results always go into the first empty column(s) from left to right and never overwrite old data.
-7. **Ranking by Problems Solved:** Supports choosing between *All-time solved* or *Solved in a date range* (where supported by the platform).
+7. **Ranking by Problem Solved:** Supports choosing between *Problem Solved* or *Solved in a date range* (where supported by the platform).
 
 ---
 
@@ -157,7 +157,7 @@ An `.xlsx` file containing one sheet per platform:
   - **Preview & Fetch Progress:** Displays student preview table, grouped selected contest/feature summary, live per-student `Done / Blocked / Remaining` progress bars, `"X of Y contests processed"`, and retryable failure counts.
   - **Results:** Single page with two mutually exclusive modes decided by the feature selected in Step 1:
     - **Contest / Particular Date / Date Range:** Keeps the standard Results layout (platform tabs → contest sub-tabs, `.filter-chip` status filters `All` / `Success` / `Blocked` / `Check username` / `Incomplete`, table with `Pending` styled amber/info, Retry Failed, Download Excel, and duplicate-header confirmation dialog).
-    - **Ranking (`Batch Ranking`):** Replaces Results with the ranking layout: header with Download Excel, conditional partial warning banner (`data-component-id="banner-with-action"`, shown **only** when a platform has failed students, listing platform + failed count and offering retry / Fetch Progress), `Rating` (`#tab-rating` / `#panel-rating`) and `Problems Solved` (`#tab-solved` / `#panel-solved`) ARIA tabs with arrow-key navigation, selected platform columns only (1, 2, or 3), failed cells always marked `Incomplete` (never `0`), group maximum ratings, and scoring note.
+    - **Ranking (`Batch Ranking`):** Replaces Results with the ranking layout: header with Download Excel, conditional partial warning banner (`data-component-id="banner-with-action"`, shown **only** when a platform has failed students, listing platform + failed count and offering retry / Fetch Progress), `Rating` (`#tab-rating` / `#panel-rating`) and `Problem Solved` (`#tab-solved` / `#panel-solved`) ARIA tabs with arrow-key navigation, selected platform columns only (1, 2, or 3), failed cells always marked `Incomplete` (never `0`), group maximum ratings, and scoring note.
 
 ---
 

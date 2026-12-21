@@ -268,9 +268,9 @@ public class RankingService {
         String metricLabel = switch (metric) {
             case METRIC_RATING -> "Rating (Scaled to 100 & Averaged)";
             case METRIC_SOLVED_DATE_RANGE -> startDate != null && startDate.equals(endDate)
-                    ? "Problems Solved (" + startDate + " IST)"
-                    : "Problems Solved (" + startDate + " to " + endDate + " IST)";
-            default -> "Problems Solved (All-time)";
+                    ? "Problem Solved (" + startDate + " IST)"
+                    : "Problem Solved (" + startDate + " to " + endDate + " IST)";
+            default -> "Problem Solved";
         };
 
         return new RankingResult(
@@ -300,7 +300,12 @@ public class RankingService {
         state.markPlatformRunning(platform);
         try {
             Map<String, StudentPlatformStats> fetchedForPlatform = new LinkedHashMap<>();
-            Map<String, CodeChefClient.ProfileFetchResult> ccRunCache = new HashMap<>();
+            CodeChefClient.RunSession ccSession = "CodeChef".equals(platform)
+                    ? codeChefClient.newRunSession()
+                    : null;
+            if (ccSession != null) {
+                state.setPlatformCodeChefSession(platform, ccSession);
+            }
 
             for (UnifiedStudent student : platStudents) {
                 if (Thread.currentThread().isInterrupted()) {
@@ -316,14 +321,31 @@ public class RankingService {
                 String handle = student.getUsernames().getOrDefault(platform, "");
                 state.setPlatformCurrentStudent(platform, student.getDisplayName() + (handle.isEmpty() ? "" : " (" + handle + ")"));
 
-                StudentPlatformStats stat = fetchOneStudentStat(
-                        platform, state.metric, startDate, endDate, student, handle, ccRunCache
-                );
+                StudentPlatformStats stat;
+                if (ccSession != null && ccSession.isCircuitTripped()) {
+                    stat = StudentPlatformStats.error(
+                            student.getRegisterNumber(), student.getDisplayName(), "CodeChef", handle,
+                            CellStatus.BLOCKED, "CodeChef paused — use Retry failed only",
+                            CodeChefClient.CIRCUIT_BREAKER_REASON
+                    );
+                } else {
+                    stat = fetchOneStudentStat(
+                            platform, state.metric, startDate, endDate, student, handle, ccSession
+                    );
+                    if (ccSession != null) {
+                        CellStatus rawStatus = resolveCellStatus(stat, METRIC_RATING.equals(state.metric));
+                        ccSession.recordStudentOutcome(rawStatus == CellStatus.BLOCKED);
+                    }
+                }
                 String regKey = excelParserService.normalizeKey(student.getRegisterNumber());
                 fetchedForPlatform.put(regKey, stat);
 
                 CellStatus status = resolveCellStatus(stat, METRIC_RATING.equals(state.metric));
                 state.recordPlatformStudent(platform, status);
+            }
+
+            if (ccSession != null) {
+                ccSession.logSummary("ranking", platStudents.size());
             }
 
             state.markPlatformCompleted(platform, fetchedForPlatform, this);
@@ -339,7 +361,7 @@ public class RankingService {
             LocalDate endDate,
             UnifiedStudent student,
             String handle,
-            Map<String, CodeChefClient.ProfileFetchResult> ccRunCache
+            CodeChefClient.RunSession ccSession
     ) {
         String regNo = student.getRegisterNumber();
         String name = student.getDisplayName();
@@ -367,7 +389,7 @@ public class RankingService {
         }
 
         boolean requireSolvedCount = !METRIC_RATING.equals(metric);
-        return codeChefClient.fetchProfileStats(regNo, name, handle, requireSolvedCount, ccRunCache);
+        return codeChefClient.fetchProfileStats(regNo, name, handle, requireSolvedCount, ccSession);
     }
 
     private boolean isRetryableStat(StudentPlatformStats stat) {
@@ -686,6 +708,7 @@ public class RankingService {
         private int retryableCount = 0;
         private String currentStudent = "Waiting in queue...";
         private String errorMessage = "";
+        private CodeChefClient.RunSession codeChefSession = null;
 
         private PlatformTracker(String platform, int total) {
             this.platform = platform;
@@ -695,9 +718,12 @@ public class RankingService {
         private PlatformProgress snapshot() {
             int done = Math.max(0, completed - blockedCount);
             int remaining = Math.max(0, total - completed);
+            Integer etaSeconds = (codeChefSession != null && "RUNNING".equals(status))
+                    ? codeChefSession.estimateEtaSeconds(remaining)
+                    : null;
             return new PlatformProgress(
                     platform, status, done, blockedCount, errorCount, retryableCount,
-                    total, remaining, currentStudent, errorMessage
+                    total, remaining, currentStudent, errorMessage, etaSeconds
             );
         }
     }
@@ -760,6 +786,13 @@ public class RankingService {
         synchronized void markRunning() {
             this.status = "RUNNING";
             this.updatedAt = Instant.now();
+        }
+
+        synchronized void setPlatformCodeChefSession(String platform, CodeChefClient.RunSession session) {
+            PlatformTracker tracker = platformTrackers.get(platform);
+            if (tracker != null) {
+                tracker.codeChefSession = session;
+            }
         }
 
         synchronized void markPlatformRunning(String platform) {

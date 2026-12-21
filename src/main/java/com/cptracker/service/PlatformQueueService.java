@@ -355,7 +355,12 @@ public class PlatformQueueService {
             Map<String, LeetCodeClient.ContestDetail> lcDetailsByKey = new HashMap<>();
             Map<String, Boolean> lcHistoryPublishedByKey = new HashMap<>();
             Map<String, List<LeetCodeClient.ContestCheckOutcome>> lcOutcomesByKey = new LinkedHashMap<>();
-            Map<String, CodeChefClient.ProfileFetchResult> ccRunProfileCache = new HashMap<>();
+            CodeChefClient.RunSession ccSession = "CodeChef".equals(state.platform)
+                    ? codeChefClient.newRunSession()
+                    : null;
+            if (ccSession != null) {
+                state.setCodeChefSession(ccSession);
+            }
 
             if ("LeetCode".equals(state.platform)) {
                 for (ContestSelection c : state.contests) {
@@ -415,12 +420,32 @@ public class PlatformQueueService {
                         lcOutcomesByKey.computeIfAbsent(key, ignored -> new ArrayList<>()).add(outcome);
                     }
                 } else {
-                    perContestResults = codeChefClient.fetchContestsForStudent(
-                            studentTargets, student.getRegisterNumber(), student.getDisplayName(), handle, ccRunProfileCache
-                    );
+                    if (ccSession != null && ccSession.isCircuitTripped()) {
+                        perContestResults = new LinkedHashMap<>();
+                        for (ContestSelection c : studentTargets) {
+                            perContestResults.put(c.contestKey(), ContestStudentResult.error(
+                                    student.getRegisterNumber(), student.getDisplayName(), handle,
+                                    CellStatus.BLOCKED, "CodeChef paused — use Retry failed only",
+                                    CodeChefClient.CIRCUIT_BREAKER_REASON
+                            ));
+                        }
+                    } else {
+                        perContestResults = codeChefClient.fetchContestsForStudent(
+                                studentTargets, student.getRegisterNumber(), student.getDisplayName(), handle, ccSession
+                        );
+                        boolean anyBlocked = perContestResults.values().stream()
+                                .anyMatch(r -> r.statusType() == CellStatus.BLOCKED || CodeChefClient.isBlockedReason(r.note()));
+                        if (ccSession != null) {
+                            ccSession.recordStudentOutcome(anyBlocked);
+                        }
+                    }
                 }
 
                 state.recordMultiContestResults(student.getRegisterNumber(), perContestResults);
+            }
+
+            if (ccSession != null) {
+                ccSession.logSummary("contest", studentsToProcess.size());
             }
 
             // LeetCode post-pass: if history is published for a contest, upgrade fallback non-error rows to verified No/NA.
@@ -553,6 +578,7 @@ public class PlatformQueueService {
         private String errorMessage = null;
         private final List<ContestStudentResult> singleResults = new ArrayList<>();
         private final Map<String, Map<String, ContestStudentResult>> resultsByContest = new LinkedHashMap<>();
+        private CodeChefClient.RunSession codeChefSession = null;
         private Instant updatedAt = Instant.now();
 
         private TaskState(
@@ -589,6 +615,10 @@ public class PlatformQueueService {
                         : null;
                 this.resultsByContest.put(c.contestKey(), existing != null ? new LinkedHashMap<>(existing) : new LinkedHashMap<>());
             }
+        }
+
+        synchronized void setCodeChefSession(CodeChefClient.RunSession session) {
+            this.codeChefSession = session;
         }
 
         synchronized void markRunning() {
@@ -696,12 +726,15 @@ public class PlatformQueueService {
                 }
 
                 List<ContestStudentResult> firstResults = exportedByContest.getOrDefault(contests.get(0).contestKey(), List.of());
+                Integer etaSeconds = (codeChefSession != null && "RUNNING".equals(status))
+                        ? codeChefSession.estimateEtaSeconds(Math.max(0, total - completed))
+                        : null;
                 return new FetchTaskStatus(
                         taskId, jobId, platform, featureType, status,
                         completed, blockedCount, retryablePairs, total, currentStudent,
                         contestId, contestName, contestDate, endDate,
                         firstResults, errorMessage,
-                        contests, contestsDone, contests.size(), exportedByContest
+                        contests, contestsDone, contests.size(), exportedByContest, etaSeconds
                 );
             }
 

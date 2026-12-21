@@ -6,16 +6,16 @@ import { PlatformBadge } from "./StatusChip";
 const PLATFORM_DELAY_SECONDS = {
   Codeforces: 2.1,
   LeetCode: 1.0,
-  CodeChef: 2.8,
+  CodeChef: 1.2,
 };
 
 function formatEta(seconds) {
   if (!Number.isFinite(seconds) || seconds <= 0) return "";
   const totalSec = Math.ceil(seconds);
-  if (totalSec < 60) return `~${totalSec}s left`;
+  if (totalSec < 60) return `about ${totalSec}s left`;
   const mins = Math.floor(totalSec / 60);
   const remSec = totalSec % 60;
-  return remSec > 0 ? `~${mins}m ${remSec}s left` : `~${mins}m left`;
+  return remSec >= 10 ? `about ${mins} min ${remSec}s left` : `about ${mins} min left`;
 }
 
 export function ProgressCard({
@@ -31,6 +31,7 @@ export function ProgressCard({
   retryableCount = 0,
   onRetry,
   retrying = false,
+  etaSeconds = null,
   layout = "card", // "card" (2-3 platforms) | "bar" (single platform)
 }) {
   const meta = PLATFORM_META[platform];
@@ -45,7 +46,11 @@ export function ProgressCard({
   const isFailed = status === "FAILED";
 
   const delayPerReq = PLATFORM_DELAY_SECONDS[platform] || 1.5;
-  const etaLabel = isRunning && remainingCount > 0 ? formatEta(remainingCount * delayPerReq) : "";
+  const computedEtaSec =
+    etaSeconds != null && Number.isFinite(etaSeconds) && etaSeconds > 0
+      ? etaSeconds
+      : remainingCount * delayPerReq;
+  const etaLabel = isRunning && remainingCount > 0 ? formatEta(computedEtaSec) : "";
 
   const statusContent = (
     <div

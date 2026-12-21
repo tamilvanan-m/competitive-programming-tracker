@@ -70,6 +70,7 @@ export default function App() {
   // Upload & parsed preview state
   const [selectedFile, setSelectedFile] = useState(null);
   const [uploading, setUploading] = useState(false);
+  const [uploadProgress, setUploadProgress] = useState(0);
   const [reparsing, setReparsing] = useState(false);
   const [uploadError, setUploadError] = useState("");
   const [preview, setPreview] = useState(null);
@@ -332,7 +333,11 @@ export default function App() {
     if (!file) return;
     if (!file.name.toLowerCase().endsWith(".xlsx")) {
       setSelectedFile(null);
-      setUploadError("Only strict OOXML .xlsx files are supported.");
+      setUploadError(
+        file.name.toLowerCase().endsWith(".csv")
+          ? "Only strict OOXML .xlsx files are supported (.csv is rejected by the server)."
+          : "Only strict OOXML .xlsx files are supported."
+      );
       return;
     }
     if (file.size > MAX_FILE_SIZE_BYTES) {
@@ -355,22 +360,44 @@ export default function App() {
       setUploadError("Please choose an .xlsx file first.");
       return false;
     }
+    setUploadProgress(6);
     if (isReparse) setReparsing(true);
     else setUploading(true);
+
+    // Smoothly advance indicator while the server parses the workbook
+    let simTimer = window.setInterval(() => {
+      setUploadProgress((curr) => (curr < 88 ? curr + Math.max(2, Math.round((88 - curr) * 0.22)) : curr));
+    }, 120);
 
     try {
       stopAllPolling();
       await deleteJob(activeJobId);
-      const data = await uploadWorkbook(file, platforms);
+      const data = await uploadWorkbook(file, platforms, {
+        onProgress: (pct) => setUploadProgress((curr) => Math.max(curr, pct)),
+      });
+      window.clearInterval(simTimer);
+      simTimer = null;
+      setUploadProgress(100);
       resetAllTasks();
       setPreview(data);
       setActiveJobId(data.jobId);
       setRankingPlatforms(data.selectedPlatforms || []);
+      if (isReparse) setReparsing(false);
+      else setUploading(false);
       if (goToPreview) {
+        const reduced =
+          typeof window !== "undefined" &&
+          window.matchMedia?.("(prefers-reduced-motion: reduce)").matches;
+        await new Promise((r) => setTimeout(r, reduced ? 200 : 950));
         setActiveStep("preview-progress");
       }
       return true;
     } catch (err) {
+      if (simTimer) {
+        window.clearInterval(simTimer);
+        simTimer = null;
+      }
+      setUploadProgress(0);
       if (!isReparse) {
         setPreview(null);
         setActiveJobId(null);
@@ -378,6 +405,7 @@ export default function App() {
       setUploadError(err.message);
       return false;
     } finally {
+      if (simTimer) window.clearInterval(simTimer);
       if (isReparse) setReparsing(false);
       else setUploading(false);
     }
@@ -1228,10 +1256,16 @@ export default function App() {
               onClearFile={() => {
                 setSelectedFile(null);
                 setUploadError("");
+                setUploadProgress(0);
               }}
               uploading={uploading}
+              uploadProgress={uploadProgress}
               reparsing={reparsing}
               uploadError={uploadError}
+              onDismissUploadError={() => setUploadError("")}
+              onRetryUpload={() =>
+                performUpload(selectedFile, selectedPlatforms, Boolean(preview && activeJobId), false)
+              }
               preview={preview}
               activeJobId={activeJobId}
               unparsedSelected={unparsedSelected}

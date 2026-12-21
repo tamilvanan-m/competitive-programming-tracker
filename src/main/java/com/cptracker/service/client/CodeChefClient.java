@@ -8,9 +8,13 @@ import com.cptracker.model.ContestStudentResult;
 import com.cptracker.model.StudentPlatformStats;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.stereotype.Service;
 
+import java.io.ByteArrayInputStream;
 import java.io.IOException;
+import java.io.InputStream;
 import java.net.URI;
 import java.net.URLEncoder;
 import java.net.http.HttpClient;
@@ -26,21 +30,33 @@ import java.time.ZonedDateTime;
 import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
 import java.util.Comparator;
+import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.concurrent.ThreadLocalRandom;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
+import java.util.zip.GZIPInputStream;
 
 /**
- * Fetches past contest lists and public profile data from CodeChef using IST dates and rate-limit pacing.
+ * Fetches past contest lists and public profile data from CodeChef sequentially using IST dates,
+ * honest headers, HTTP/2 + gzip keep-alive, request-start adaptive pacing, and timing logs.
  */
 @Service
 public class CodeChefClient {
 
+    private static final Logger log = LoggerFactory.getLogger(CodeChefClient.class);
+
     public static final ZoneId IST = ZoneId.of("Asia/Kolkata");
+    public static final String BLOCKED_REASON = "CodeChef blocked request (rate limit / bot check)";
+    public static final String CIRCUIT_BREAKER_REASON =
+            "CodeChef paused after 4 consecutive blocked students (blocked)";
+    private static final String HONEST_USER_AGENT = "CPTracker/1.0 (+competitive-programming-tracker)";
+
     private static final DateTimeFormatter IST_TIME_FORMAT =
             DateTimeFormatter.ofPattern("yyyy-MM-dd hh:mm a 'IST'", Locale.ENGLISH);
     private static final Pattern VALID_HANDLE = Pattern.compile("^[A-Za-z0-9_.-]+$");
@@ -51,18 +67,18 @@ public class CodeChefClient {
     private static final Pattern CONTEST_BLOCK_PATTERN = Pattern.compile("<div\\s+class=[\"']content[\"']>\\s*<h5>(.*?)</h5>\\s*<p>(.*?)</p>\\s*</div>", Pattern.DOTALL | Pattern.CASE_INSENSITIVE);
     private static final Pattern PROBLEM_SPAN_PATTERN = Pattern.compile("<span[^>]*>([^<]+)</span>", Pattern.CASE_INSENSITIVE);
     private static final Pattern HTML_TAG_PATTERN = Pattern.compile("<[^>]+>");
-    public static final String BLOCKED_REASON = "CodeChef blocked request (rate limit / bot check)";
 
     private static final int CONTEST_PAGE_SIZE = 20;
     private static final int MAX_CONTEST_PAGES = 15;
     private static final int MAX_BLOCK_RETRIES = 3;
+    private static final long MAX_HONORED_RETRY_AFTER_MS = 120_000L;
 
     private final TrackerProperties properties;
     private final ObjectMapper objectMapper;
     private final HttpClient httpClient;
 
     private final Object requestSerialLock = new Object();
-    private long lastRequestEpochMs = 0L;
+    private long lastRequestStartEpochMs = 0L;
 
     private final Object cacheLock = new Object();
     private List<CodeChefContest> cachedContests = List.of();
@@ -72,13 +88,49 @@ public class CodeChefClient {
         this.properties = properties;
         this.objectMapper = objectMapper;
         this.httpClient = HttpClient.newBuilder()
-                .connectTimeout(Duration.ofSeconds(10))
+                .version(HttpClient.Version.HTTP_2)
+                .connectTimeout(Duration.ofSeconds(5))
                 .followRedirects(HttpClient.Redirect.NORMAL)
                 .build();
     }
 
     /**
+     * Creates a fresh per-run session owning adaptive delay state, case-insensitive profile cache,
+     * circuit-breaker streak, and timing breakdown metrics.
+     */
+    public RunSession newRunSession() {
+        return new RunSession(
+                properties.getCodechefRequestDelayMs(),
+                properties.getCodechefRequestJitterMs(),
+                properties.getCodechefMinDelayMs(),
+                properties.getCodechefMaxDelayMs(),
+                properties.getCodechefSpeedupStreak(),
+                properties.getCodechefSpeedupFactor(),
+                properties.getCodechefCircuitBreakerLimit(),
+                null
+        );
+    }
+
+    /**
+     * Wraps an existing caller-supplied profile cache map in a RunSession so legacy signatures benefit
+     * from adaptive pacing, timing logs, and ETA tracking.
+     */
+    public RunSession newRunSession(Map<String, ProfileFetchResult> externalCache) {
+        return new RunSession(
+                properties.getCodechefRequestDelayMs(),
+                properties.getCodechefRequestJitterMs(),
+                properties.getCodechefMinDelayMs(),
+                properties.getCodechefMaxDelayMs(),
+                properties.getCodechefSpeedupStreak(),
+                properties.getCodechefSpeedupFactor(),
+                properties.getCodechefCircuitBreakerLimit(),
+                externalCache
+        );
+    }
+
+    /**
      * Returns past CodeChef contests whose start date falls on the requested IST date.
+     * Contests are cached so the list is fetched once per run rather than once per student.
      */
     public List<CodeChefContest> getContestsOnIstDate(LocalDate istDate) {
         List<CodeChefContest> allContests = loadPastContests(istDate);
@@ -104,7 +156,11 @@ public class CodeChefClient {
      * Returns true when an error note indicates CodeChef blocked or rate-limited the request.
      */
     public static boolean isBlockedReason(String note) {
-        return note != null && note.toLowerCase(Locale.ROOT).contains("blocked request");
+        if (note == null) {
+            return false;
+        }
+        String lower = note.toLowerCase(Locale.ROOT);
+        return lower.contains("blocked request") || lower.contains("paused after") && lower.contains("blocked");
     }
 
     /**
@@ -117,7 +173,7 @@ public class CodeChefClient {
             String studentName,
             String rawHandle
     ) {
-        return fetchContestResult(contestCode, contestName, registerNumber, studentName, rawHandle, null);
+        return fetchContestResult(contestCode, contestName, registerNumber, studentName, rawHandle, (Map<String, ProfileFetchResult>) null);
     }
 
     /**
@@ -129,6 +185,19 @@ public class CodeChefClient {
             String studentName,
             String rawHandle,
             Map<String, ProfileFetchResult> runProfileCache
+    ) {
+        return fetchContestsForStudent(contests, registerNumber, studentName, rawHandle, newRunSession(runProfileCache));
+    }
+
+    /**
+     * Fetches one student's CodeChef profile once using the active RunSession and evaluates every selected contest.
+     */
+    public Map<String, ContestStudentResult> fetchContestsForStudent(
+            List<ContestSelection> contests,
+            String registerNumber,
+            String studentName,
+            String rawHandle,
+            RunSession session
     ) {
         Map<String, ContestStudentResult> out = new LinkedHashMap<>();
         if (contests == null || contests.isEmpty()) {
@@ -156,8 +225,10 @@ public class CodeChefClient {
         }
 
         try {
-            ProfileFetchResult page = fetchProfileHtml(handle, runProfileCache);
+            ProfileFetchOutcome fetch = fetchProfileHtml(handle, session);
+            ProfileFetchResult page = fetch.result();
             if (!page.found()) {
+                logStudentTiming(handle, fetch, 0L);
                 for (ContestSelection c : contests) {
                     out.put(c.contestKey(), ContestStudentResult.error(
                             registerNumber, studentName, handle,
@@ -167,7 +238,12 @@ public class CodeChefClient {
                 return out;
             }
 
-            ParsedProfile profile = parseProfileHtml(page.html());
+            long parseStart = System.currentTimeMillis();
+            ParsedProfile profile = parseProfileHtml(page.html(), true);
+            long parseMs = System.currentTimeMillis() - parseStart;
+            session.recordParseMs(parseMs);
+            logStudentTiming(handle, fetch, parseMs);
+
             if (!profile.validProfile()) {
                 for (ContestSelection c : contests) {
                     out.put(c.contestKey(), ContestStudentResult.error(
@@ -242,82 +318,16 @@ public class CodeChefClient {
             String rawHandle,
             Map<String, ProfileFetchResult> runProfileCache
     ) {
-        String handle = rawHandle == null ? "" : rawHandle.trim();
-        if (handle.isEmpty()) {
-            return ContestStudentResult.error(
-                    registerNumber, studentName, "",
-                    CellStatus.INVALID_USER, "Check username in Excel", "Missing CodeChef username"
-            );
-        }
-        if (!VALID_HANDLE.matcher(handle).matches()) {
-            return ContestStudentResult.error(
-                    registerNumber, studentName, handle,
-                    CellStatus.INVALID_USER, "Check username in Excel", "Invalid CodeChef username format"
-            );
-        }
-
-        try {
-            ProfileFetchResult page = fetchProfileHtml(handle, runProfileCache);
-            if (!page.found()) {
-                return ContestStudentResult.error(
-                        registerNumber, studentName, handle,
-                        page.statusType(), hintFor(page.statusType()), page.errorReason()
-                );
-            }
-
-            ParsedProfile profile = parseProfileHtml(page.html());
-            if (!profile.validProfile()) {
-                return ContestStudentResult.error(
-                        registerNumber, studentName, handle,
-                        CellStatus.INCOMPLETE, "Incomplete profile data", "Incomplete profile data from CodeChef"
-                );
-            }
-
-            boolean inRatingHistory = matchesContestInRatings(profile.ratingEntries(), contestCode, contestName);
-            Integer solvedCount = findSolvedCountForContest(profile.solvedByContest(), contestName);
-
-            if (solvedCount != null) {
-                return new ContestStudentResult(
-                        registerNumber,
-                        studentName,
-                        handle,
-                        "Yes",
-                        String.valueOf(solvedCount),
-                        inRatingHistory ? "From CodeChef profile" : "From CodeChef solved history"
-                );
-            }
-
-            if (inRatingHistory) {
-                return new ContestStudentResult(
-                        registerNumber,
-                        studentName,
-                        handle,
-                        "Yes",
-                        "0",
-                        "Attended rated contest (0 solved)"
-                );
-            }
-
-            return new ContestStudentResult(
-                    registerNumber,
-                    studentName,
-                    handle,
-                    "No",
-                    "NA",
-                    "Did not participate in contest"
-            );
-        } catch (InterruptedException ex) {
-            Thread.currentThread().interrupt();
-            return ContestStudentResult.error(
-                    registerNumber, studentName, handle,
-                    CellStatus.TEMP_ERROR, hintFor(CellStatus.TEMP_ERROR), "Fetch interrupted"
-            );
-        } catch (Exception ex) {
-            return ContestStudentResult.error(
-                    registerNumber, studentName, handle,
-                    CellStatus.TEMP_ERROR, hintFor(CellStatus.TEMP_ERROR), "Failed to fetch from CodeChef"
-            );
-        }
+        ContestSelection single = new ContestSelection(
+                "CodeChef", contestCode, contestName, "", 0L, 0L, "", ""
+        );
+        Map<String, ContestStudentResult> map = fetchContestsForStudent(
+                List.of(single), registerNumber, studentName, rawHandle, newRunSession(runProfileCache)
+        );
+        return map.values().stream().findFirst().orElseGet(() -> ContestStudentResult.error(
+                registerNumber, studentName, rawHandle == null ? "" : rawHandle.trim(),
+                CellStatus.TEMP_ERROR, hintFor(CellStatus.TEMP_ERROR), "Failed to fetch from CodeChef"
+        ));
     }
 
     /**
@@ -328,7 +338,7 @@ public class CodeChefClient {
             String studentName,
             String rawHandle
     ) {
-        return fetchProfileStats(registerNumber, studentName, rawHandle, true, null);
+        return fetchProfileStats(registerNumber, studentName, rawHandle, true, newRunSession());
     }
 
     /**
@@ -340,6 +350,20 @@ public class CodeChefClient {
             String rawHandle,
             boolean requireSolvedCount,
             Map<String, ProfileFetchResult> runProfileCache
+    ) {
+        return fetchProfileStats(registerNumber, studentName, rawHandle, requireSolvedCount, newRunSession(runProfileCache));
+    }
+
+    /**
+     * Fetches one student's CodeChef stats using the active RunSession.
+     * When requireSolvedCount is false (Rating-only ranking), skips parsing the problems-solved HTML section.
+     */
+    public StudentPlatformStats fetchProfileStats(
+            String registerNumber,
+            String studentName,
+            String rawHandle,
+            boolean requireSolvedCount,
+            RunSession session
     ) {
         String handle = rawHandle == null ? "" : rawHandle.trim();
         if (handle.isEmpty()) {
@@ -356,15 +380,23 @@ public class CodeChefClient {
         }
 
         try {
-            ProfileFetchResult page = fetchProfileHtml(handle, runProfileCache);
+            ProfileFetchOutcome fetch = fetchProfileHtml(handle, session);
+            ProfileFetchResult page = fetch.result();
             if (!page.found()) {
+                logStudentTiming(handle, fetch, 0L);
                 return StudentPlatformStats.error(
                         registerNumber, studentName, "CodeChef", handle,
                         page.statusType(), hintFor(page.statusType()), page.errorReason()
                 );
             }
 
-            ParsedProfile profile = parseProfileHtml(page.html());
+            long parseStart = System.currentTimeMillis();
+            // CodeChef serves one HTML page per user; skip regex parsing of unused solved blocks for rating-only runs.
+            ParsedProfile profile = parseProfileHtml(page.html(), requireSolvedCount);
+            long parseMs = System.currentTimeMillis() - parseStart;
+            session.recordParseMs(parseMs);
+            logStudentTiming(handle, fetch, parseMs);
+
             if (!profile.validProfile() || (requireSolvedCount && profile.totalSolved() == null)) {
                 return StudentPlatformStats.error(
                         registerNumber, studentName, "CodeChef", handle,
@@ -398,6 +430,73 @@ public class CodeChefClient {
         }
     }
 
+    /**
+     * Parses a CodeChef user profile page. Exposed package-privately for focused tests.
+     */
+    ParsedProfile parseProfileHtml(String html, boolean includeSolvedSection) {
+        Integer currentRating = null;
+        Matcher ratingMatcher = RATING_NUMBER_PATTERN.matcher(html);
+        if (ratingMatcher.find()) {
+            String rawRating = ratingMatcher.group(1).trim();
+            try {
+                currentRating = Integer.parseInt(rawRating.replaceAll("[^0-9-]", ""));
+            } catch (NumberFormatException ignored) {
+                currentRating = null;
+            }
+        }
+
+        Integer totalSolved = null;
+        if (includeSolvedSection) {
+            Matcher totalMatcher = TOTAL_SOLVED_PATTERN.matcher(html);
+            if (totalMatcher.find()) {
+                totalSolved = Integer.parseInt(totalMatcher.group(1));
+            }
+        }
+
+        List<RatingEntry> ratingEntries = new ArrayList<>();
+        boolean hasRatingArray = false;
+        Matcher allRatingMatcher = ALL_RATING_PATTERN.matcher(html);
+        if (allRatingMatcher.find()) {
+            hasRatingArray = true;
+            try {
+                JsonNode arr = objectMapper.readTree(allRatingMatcher.group(1));
+                if (arr.isArray()) {
+                    for (JsonNode item : arr) {
+                        ratingEntries.add(new RatingEntry(
+                                item.path("code").asText("").trim(),
+                                item.path("name").asText("").trim()
+                        ));
+                    }
+                }
+            } catch (Exception ignored) {
+                // Keep empty ratingEntries if malformed.
+            }
+        }
+
+        Map<String, Integer> solvedByContest = new LinkedHashMap<>();
+        boolean hasSolvedSection = false;
+        if (includeSolvedSection) {
+            Matcher sectionMatcher = PROBLEMS_SECTION_PATTERN.matcher(html);
+            if (sectionMatcher.find()) {
+                hasSolvedSection = true;
+                String sectionHtml = sectionMatcher.group(1);
+                Matcher blockMatcher = CONTEST_BLOCK_PATTERN.matcher(sectionHtml);
+                while (blockMatcher.find()) {
+                    String heading = stripHtml(blockMatcher.group(1));
+                    String body = blockMatcher.group(2);
+                    if (heading.isEmpty()) {
+                        continue;
+                    }
+                    int count = countSolvedProblemsInBlock(body);
+                    solvedByContest.put(normalizeContestName(heading), count);
+                }
+            }
+        }
+
+        boolean valid = totalSolved != null || hasRatingArray || hasSolvedSection || currentRating != null;
+        return new ParsedProfile(valid, currentRating, totalSolved, ratingEntries, solvedByContest);
+    }
+
     private List<CodeChefContest> loadPastContests(LocalDate targetIstDate) {
         int cacheMinutes = properties.getCodechefContestCacheMinutes();
         synchronized (cacheLock) {
@@ -414,6 +513,7 @@ public class CodeChefClient {
             }
         }
 
+        RunSession lookupSession = newRunSession();
         List<CodeChefContest> collected = new ArrayList<>();
         try {
             for (int page = 0; page < MAX_CONTEST_PAGES; page++) {
@@ -421,7 +521,7 @@ public class CodeChefClient {
                 String url = baseUrl() + "/api/list/contests/past?sort_by=START&sorting_order=desc&offset="
                         + offset + "&mode=all";
 
-                HttpResponse<String> response = sendGetWithRetry(url, "application/json");
+                DecodedResponse response = sendGetWithRetry(url, "application/json", lookupSession);
                 if (response.statusCode() == 403 || isBotChallenge(response.body())) {
                     throw new IllegalStateException("CodeChef blocked contest lookup (bot check). Please try again shortly.");
                 }
@@ -478,20 +578,19 @@ public class CodeChefClient {
         }
     }
 
-    private ProfileFetchResult fetchProfileHtml(String handle, Map<String, ProfileFetchResult> runProfileCache)
+    private ProfileFetchOutcome fetchProfileHtml(String handle, RunSession session)
             throws IOException, InterruptedException {
         String cacheKey = handle.toLowerCase(Locale.ROOT);
-        if (runProfileCache != null) {
-            ProfileFetchResult cached = runProfileCache.get(cacheKey);
-            if (cached != null) {
-                return cached;
-            }
+        ProfileFetchResult cached = session.getCachedProfile(cacheKey);
+        if (cached != null) {
+            session.recordCacheHit();
+            return new ProfileFetchOutcome(cached, true, 0L, 0L, 0L);
         }
 
         String encoded = URLEncoder.encode(handle, StandardCharsets.UTF_8);
         String url = baseUrl() + "/users/" + encoded;
 
-        HttpResponse<String> response = sendGetWithRetry(url, "text/html,application/xhtml+xml");
+        DecodedResponse response = sendGetWithRetry(url, "text/html,application/xhtml+xml", session);
         int status = response.statusCode();
         String body = response.body() != null ? response.body() : "";
 
@@ -506,63 +605,79 @@ public class CodeChefClient {
             result = new ProfileFetchResult(true, body, "", CellStatus.SUCCESS);
         }
 
-        if (runProfileCache != null) {
-            runProfileCache.put(cacheKey, result);
-        }
-        return result;
+        session.putCachedProfile(cacheKey, result);
+        return new ProfileFetchOutcome(result, false, response.waitMs(), response.networkMs(), response.retryBackoffMs());
     }
 
-    private String hintFor(CellStatus status) {
-        return switch (status) {
-            case INVALID_USER -> "Check username in Excel";
-            case BLOCKED -> "Rate limit / bot check — use Retry failed only";
-            case TEMP_ERROR -> "Temporary failure — use Retry failed only";
-            case INCOMPLETE -> "Incomplete profile data";
-            case SUCCESS -> "";
-        };
-    }
-
-    private HttpResponse<String> sendGetWithRetry(String url, String acceptHeader)
+    private DecodedResponse sendGetWithRetry(String url, String acceptHeader, RunSession session)
             throws IOException, InterruptedException {
+        long waitMs = 0L;
+        long totalNetworkMs = 0L;
+        long totalRetryBackoffMs = 0L;
+
         synchronized (requestSerialLock) {
             IOException lastIo = null;
             for (int attempt = 0; attempt <= MAX_BLOCK_RETRIES; attempt++) {
                 if (attempt == 0) {
-                    respectRateLimit();
+                    long scheduledDelayMs = session.pacer().nextTargetDelayMs();
+                    waitMs = sleepUntilNextSlotFromStart(scheduledDelayMs);
+                    session.recordWaitMs(waitMs);
+                    session.recordDelaySample(scheduledDelayMs);
                 }
+
+                // Mark request START time right before sending so network & parsing time overlap the next pacing slot.
+                lastRequestStartEpochMs = System.currentTimeMillis();
+                session.recordHttpRequest();
 
                 HttpRequest request = HttpRequest.newBuilder(URI.create(url))
                         .timeout(Duration.ofSeconds(15))
+                        .header("User-Agent", HONEST_USER_AGENT)
                         .header("Accept", acceptHeader)
+                        .header("Accept-Encoding", "gzip")
                         .GET()
                         .build();
 
+                long netStart = System.currentTimeMillis();
                 try {
-                    HttpResponse<String> response = httpClient.send(request, HttpResponse.BodyHandlers.ofString());
-                    lastRequestEpochMs = System.currentTimeMillis();
+                    HttpResponse<byte[]> response = httpClient.send(request, HttpResponse.BodyHandlers.ofByteArray());
+                    long netElapsed = System.currentTimeMillis() - netStart;
+                    totalNetworkMs += netElapsed;
+                    session.recordNetworkMs(netElapsed);
 
                     int code = response.statusCode();
-                    String body = response.body() != null ? response.body() : "";
+                    String body = decodeResponseBody(response);
                     boolean blocked = code == 403 || code == 429 || isBotChallenge(body);
                     boolean transientErr = code == 502 || code == 503 || code == 504;
 
+                    if (blocked) {
+                        session.pacer().onBlocked();
+                        session.recordBlock();
+                    } else if (code >= 200 && code < 300) {
+                        session.pacer().onSuccess();
+                    }
+
                     if ((blocked || transientErr) && attempt < MAX_BLOCK_RETRIES) {
-                        long waitMs = computeRetryWaitMs(attempt, response);
-                        if (waitMs > 0) {
-                            Thread.sleep(waitMs);
+                        long backoffWait = computeRetryWaitMs(attempt, response);
+                        if (backoffWait > 0) {
+                            Thread.sleep(backoffWait);
+                            totalRetryBackoffMs += backoffWait;
+                            session.recordRetryBackoffMs(backoffWait);
                         }
-                        lastRequestEpochMs = System.currentTimeMillis();
                         continue;
                     }
-                    return response;
+                    return new DecodedResponse(code, body, waitMs, totalNetworkMs, totalRetryBackoffMs);
                 } catch (IOException ex) {
+                    long netElapsed = System.currentTimeMillis() - netStart;
+                    totalNetworkMs += netElapsed;
+                    session.recordNetworkMs(netElapsed);
                     lastIo = ex;
                     if (attempt < MAX_BLOCK_RETRIES) {
-                        long waitMs = backoffForAttempt(attempt);
-                        if (waitMs > 0) {
-                            Thread.sleep(waitMs);
+                        long backoffWait = backoffForAttempt(attempt);
+                        if (backoffWait > 0) {
+                            Thread.sleep(backoffWait);
+                            totalRetryBackoffMs += backoffWait;
+                            session.recordRetryBackoffMs(backoffWait);
                         }
-                        lastRequestEpochMs = System.currentTimeMillis();
                     }
                 }
             }
@@ -570,9 +685,44 @@ public class CodeChefClient {
         }
     }
 
-    private long computeRetryWaitMs(int failedAttempt, HttpResponse<String> response) {
+    /**
+     * Sleeps only until (previousRequestStart + targetDelayMs), so network and parsing time do not stack
+     * on top of the pacing delay. Strictly one request runs at a time inside requestSerialLock.
+     */
+    private long sleepUntilNextSlotFromStart(long targetDelayMs) throws InterruptedException {
+        if (targetDelayMs <= 0 || lastRequestStartEpochMs <= 0) {
+            return 0L;
+        }
+        long now = System.currentTimeMillis();
+        long nextAllowedEpochMs = lastRequestStartEpochMs + targetDelayMs;
+        long remainingMs = nextAllowedEpochMs - now;
+        if (remainingMs <= 0) {
+            return 0L;
+        }
+        Thread.sleep(remainingMs);
+        return remainingMs;
+    }
+
+    private String decodeResponseBody(HttpResponse<byte[]> response) throws IOException {
+        byte[] raw = response.body();
+        if (raw == null || raw.length == 0) {
+            return "";
+        }
+        String encoding = response.headers().firstValue("Content-Encoding").orElse("");
+        if (encoding.toLowerCase(Locale.ROOT).contains("gzip")) {
+            try (InputStream gis = new GZIPInputStream(new ByteArrayInputStream(raw))) {
+                return new String(gis.readAllBytes(), StandardCharsets.UTF_8);
+            }
+        }
+        return new String(raw, StandardCharsets.UTF_8);
+    }
+
+    private long computeRetryWaitMs(int failedAttempt, HttpResponse<?> response) {
         long backoffMs = backoffForAttempt(failedAttempt);
-        long retryAfterMs = parseRetryAfterMs(response.headers().firstValue("Retry-After").orElse(""));
+        long retryAfterMs = Math.min(
+                MAX_HONORED_RETRY_AFTER_MS,
+                parseRetryAfterMs(response.headers().firstValue("Retry-After").orElse(""))
+        );
         return Math.max(backoffMs, retryAfterMs);
     }
 
@@ -608,64 +758,22 @@ public class CodeChefClient {
         }
     }
 
-    private ParsedProfile parseProfileHtml(String html) {
-        Integer currentRating = null;
-        Matcher ratingMatcher = RATING_NUMBER_PATTERN.matcher(html);
-        if (ratingMatcher.find()) {
-            String rawRating = ratingMatcher.group(1).trim();
-            try {
-                currentRating = Integer.parseInt(rawRating.replaceAll("[^0-9-]", ""));
-            } catch (NumberFormatException ignored) {
-                currentRating = null;
-            }
-        }
+    private void logStudentTiming(String handle, ProfileFetchOutcome fetch, long parseMs) {
+        log.debug(
+                "CodeChef handle={} cached={} waitMs={} networkMs={} retryBackoffMs={} parseMs={} status={}",
+                handle, fetch.fromCache(), fetch.waitMs(), fetch.networkMs(),
+                fetch.retryBackoffMs(), parseMs, fetch.result().statusType()
+        );
+    }
 
-        Integer totalSolved = null;
-        Matcher totalMatcher = TOTAL_SOLVED_PATTERN.matcher(html);
-        if (totalMatcher.find()) {
-            totalSolved = Integer.parseInt(totalMatcher.group(1));
-        }
-
-        List<RatingEntry> ratingEntries = new ArrayList<>();
-        boolean hasRatingArray = false;
-        Matcher allRatingMatcher = ALL_RATING_PATTERN.matcher(html);
-        if (allRatingMatcher.find()) {
-            hasRatingArray = true;
-            try {
-                JsonNode arr = objectMapper.readTree(allRatingMatcher.group(1));
-                if (arr.isArray()) {
-                    for (JsonNode item : arr) {
-                        ratingEntries.add(new RatingEntry(
-                                item.path("code").asText("").trim(),
-                                item.path("name").asText("").trim()
-                        ));
-                    }
-                }
-            } catch (Exception ignored) {
-                // Keep empty ratingEntries if malformed.
-            }
-        }
-
-        Map<String, Integer> solvedByContest = new LinkedHashMap<>();
-        boolean hasSolvedSection = false;
-        Matcher sectionMatcher = PROBLEMS_SECTION_PATTERN.matcher(html);
-        if (sectionMatcher.find()) {
-            hasSolvedSection = true;
-            String sectionHtml = sectionMatcher.group(1);
-            Matcher blockMatcher = CONTEST_BLOCK_PATTERN.matcher(sectionHtml);
-            while (blockMatcher.find()) {
-                String heading = stripHtml(blockMatcher.group(1));
-                String body = blockMatcher.group(2);
-                if (heading.isEmpty()) {
-                    continue;
-                }
-                int count = countSolvedProblemsInBlock(body);
-                solvedByContest.put(normalizeContestName(heading), count);
-            }
-        }
-
-        boolean valid = totalSolved != null || hasRatingArray || hasSolvedSection || currentRating != null;
-        return new ParsedProfile(valid, currentRating, totalSolved, ratingEntries, solvedByContest);
+    private String hintFor(CellStatus status) {
+        return switch (status) {
+            case INVALID_USER -> "Check username in Excel";
+            case BLOCKED -> "Rate limit / bot check — use Retry failed only";
+            case TEMP_ERROR -> "Temporary failure — use Retry failed only";
+            case INCOMPLETE -> "Incomplete profile data";
+            case SUCCESS -> "";
+        };
     }
 
     private int countSolvedProblemsInBlock(String paragraphHtml) {
@@ -738,7 +846,6 @@ public class CodeChefClient {
         if (raw == null) {
             return "";
         }
-        // Strip parenthesized suffixes like "(Rated till 6 Star)" or "(Rated)" and extra punctuation/spaces.
         String noParens = raw.replaceAll("\\([^)]*\\)", " ");
         return noParens.toLowerCase(Locale.ROOT)
                 .replaceAll("[^a-z0-9]+", " ")
@@ -763,35 +870,275 @@ public class CodeChefClient {
         return body.contains("_cf_chl_opt") || body.contains("Just a moment...");
     }
 
-    private void respectRateLimit() throws InterruptedException {
-        long baseDelayMs = properties.getCodechefRequestDelayMs();
-        if (baseDelayMs <= 0) {
-            return;
-        }
-        long jitterBound = Math.max(0L, properties.getCodechefRequestJitterMs());
-        long jitterMs = jitterBound > 0 ? ThreadLocalRandom.current().nextLong(0L, jitterBound + 1L) : 0L;
-        long targetDelayMs = baseDelayMs + jitterMs;
-
-        long now = System.currentTimeMillis();
-        long elapsed = now - lastRequestEpochMs;
-        if (lastRequestEpochMs > 0 && elapsed < targetDelayMs) {
-            Thread.sleep(targetDelayMs - elapsed);
-        }
-        lastRequestEpochMs = System.currentTimeMillis();
-    }
-
     private String baseUrl() {
         String raw = properties.getCodechefBaseUrl();
         return raw.endsWith("/") ? raw.substring(0, raw.length() - 1) : raw;
     }
 
+    /**
+     * Adaptive request-start delay controller for a single CodeChef run.
+     * Speeds up by speedupFactor after speedupStreak consecutive successes (down to minDelayMs).
+     * On any 429/403/Cloudflare block: doubles delay (up to maxDelayMs) and permanently disables speed-ups for the run.
+     */
+    public static final class AdaptivePacer {
+        private final long minDelayMs;
+        private final long maxDelayMs;
+        private final long jitterMs;
+        private final int speedupStreak;
+        private final double speedupFactor;
+
+        private long currentBaseDelayMs;
+        private int consecutiveSuccesses = 0;
+        private boolean blockedInRun = false;
+
+        public AdaptivePacer(
+                long startDelayMs,
+                long jitterMs,
+                long minDelayMs,
+                long maxDelayMs,
+                int speedupStreak,
+                double speedupFactor
+        ) {
+            this.currentBaseDelayMs = Math.max(0L, startDelayMs);
+            this.jitterMs = Math.max(0L, jitterMs);
+            this.minDelayMs = Math.max(0L, minDelayMs);
+            this.maxDelayMs = Math.max(this.minDelayMs, maxDelayMs);
+            this.speedupStreak = Math.max(1, speedupStreak);
+            this.speedupFactor = (speedupFactor > 0.0 && speedupFactor < 1.0) ? speedupFactor : 0.9;
+        }
+
+        public synchronized long nextTargetDelayMs() {
+            if (currentBaseDelayMs <= 0) {
+                return 0L;
+            }
+            long jitter = jitterMs > 0 ? ThreadLocalRandom.current().nextLong(0L, jitterMs + 1L) : 0L;
+            return currentBaseDelayMs + jitter;
+        }
+
+        public synchronized void onSuccess() {
+            if (blockedInRun || currentBaseDelayMs <= 0) {
+                return;
+            }
+            consecutiveSuccesses++;
+            if (consecutiveSuccesses >= speedupStreak) {
+                consecutiveSuccesses = 0;
+                long reduced = Math.round(currentBaseDelayMs * speedupFactor);
+                currentBaseDelayMs = Math.max(minDelayMs, reduced);
+            }
+        }
+
+        public synchronized void onBlocked() {
+            blockedInRun = true;
+            consecutiveSuccesses = 0;
+            if (currentBaseDelayMs <= 0) {
+                return;
+            }
+            long doubled = currentBaseDelayMs >= maxDelayMs / 2 ? maxDelayMs : currentBaseDelayMs * 2L;
+            currentBaseDelayMs = Math.min(maxDelayMs, Math.max(minDelayMs, doubled));
+        }
+
+        public synchronized long getCurrentBaseDelayMs() {
+            return currentBaseDelayMs;
+        }
+
+        public synchronized boolean isBlockedInRun() {
+            return blockedInRun;
+        }
+    }
+
+    /**
+     * Per-run state: adaptive pacing, case-insensitive profile cache, circuit breaker, timing totals, and live ETA.
+     */
+    public static final class RunSession {
+        private final AdaptivePacer pacer;
+        private final Map<String, ProfileFetchResult> profileCache;
+        private final int circuitBreakerLimit;
+        private final long startedAtMs = System.currentTimeMillis();
+
+        private final AtomicLong totalWaitMs = new AtomicLong();
+        private final AtomicLong totalNetworkMs = new AtomicLong();
+        private final AtomicLong totalRetryBackoffMs = new AtomicLong();
+        private final AtomicLong totalParseMs = new AtomicLong();
+        private final AtomicLong totalDelayScheduledMs = new AtomicLong();
+        private final AtomicInteger delaySamples = new AtomicInteger();
+        private final AtomicInteger httpRequests = new AtomicInteger();
+        private final AtomicInteger cacheHits = new AtomicInteger();
+        private final AtomicInteger blocks = new AtomicInteger();
+        private final AtomicInteger consecutiveBlockedStudents = new AtomicInteger();
+        private volatile boolean circuitTripped = false;
+
+        RunSession(
+                long startDelayMs,
+                long jitterMs,
+                long minDelayMs,
+                long maxDelayMs,
+                int speedupStreak,
+                double speedupFactor,
+                int circuitBreakerLimit,
+                Map<String, ProfileFetchResult> externalCache
+        ) {
+            this.pacer = new AdaptivePacer(startDelayMs, jitterMs, minDelayMs, maxDelayMs, speedupStreak, speedupFactor);
+            this.profileCache = externalCache != null ? externalCache : new HashMap<>();
+            this.circuitBreakerLimit = Math.max(1, circuitBreakerLimit);
+        }
+
+        public AdaptivePacer pacer() {
+            return pacer;
+        }
+
+        ProfileFetchResult getCachedProfile(String lowerKey) {
+            synchronized (profileCache) {
+                return profileCache.get(lowerKey);
+            }
+        }
+
+        void putCachedProfile(String lowerKey, ProfileFetchResult result) {
+            synchronized (profileCache) {
+                profileCache.put(lowerKey, result);
+            }
+        }
+
+        void recordWaitMs(long ms) {
+            totalWaitMs.addAndGet(ms);
+        }
+
+        void recordNetworkMs(long ms) {
+            totalNetworkMs.addAndGet(ms);
+        }
+
+        void recordRetryBackoffMs(long ms) {
+            totalRetryBackoffMs.addAndGet(ms);
+        }
+
+        void recordParseMs(long ms) {
+            totalParseMs.addAndGet(ms);
+        }
+
+        void recordDelaySample(long ms) {
+            totalDelayScheduledMs.addAndGet(ms);
+            delaySamples.incrementAndGet();
+        }
+
+        void recordHttpRequest() {
+            httpRequests.incrementAndGet();
+        }
+
+        void recordCacheHit() {
+            cacheHits.incrementAndGet();
+        }
+
+        void recordBlock() {
+            blocks.incrementAndGet();
+        }
+
+        /**
+         * Updates the consecutive-blocked-students circuit breaker.
+         * Returns true once circuitBreakerLimit (default 4) students in a row remain BLOCKED after retries.
+         */
+        public boolean recordStudentOutcome(boolean studentStillBlocked) {
+            if (studentStillBlocked) {
+                if (consecutiveBlockedStudents.incrementAndGet() >= circuitBreakerLimit) {
+                    circuitTripped = true;
+                }
+            } else {
+                consecutiveBlockedStudents.set(0);
+            }
+            return circuitTripped;
+        }
+
+        public boolean isCircuitTripped() {
+            return circuitTripped;
+        }
+
+        /**
+         * Live ETA in whole seconds computed from remaining students, current adaptive delay, and average request time.
+         */
+        public int estimateEtaSeconds(int remainingStudents) {
+            if (remainingStudents <= 0 || circuitTripped) {
+                return 0;
+            }
+            int reqs = httpRequests.get();
+            long currentDelay = pacer.getCurrentBaseDelayMs();
+            long avgObservedMs = reqs > 0
+                    ? (totalNetworkMs.get() + totalWaitMs.get() + totalRetryBackoffMs.get()) / reqs
+                    : currentDelay;
+            long perStudentMs = Math.max(currentDelay, avgObservedMs);
+            if (perStudentMs <= 0) {
+                return 0;
+            }
+            return (int) Math.ceil((remainingStudents * (double) perStudentMs) / 1000.0);
+        }
+
+        public RunMetrics snapshotMetrics() {
+            long elapsedMs = System.currentTimeMillis() - startedAtMs;
+            int samples = delaySamples.get();
+            long avgDelayMs = samples > 0 ? totalDelayScheduledMs.get() / samples : pacer.getCurrentBaseDelayMs();
+            return new RunMetrics(
+                    elapsedMs,
+                    totalWaitMs.get(),
+                    totalNetworkMs.get(),
+                    totalRetryBackoffMs.get(),
+                    totalParseMs.get(),
+                    httpRequests.get(),
+                    cacheHits.get(),
+                    blocks.get(),
+                    avgDelayMs,
+                    pacer.getCurrentBaseDelayMs(),
+                    circuitTripped
+            );
+        }
+
+        public void logSummary(String modeLabel, int totalStudents) {
+            RunMetrics m = snapshotMetrics();
+            log.info(
+                    "CodeChef {} complete: students={} requests={} cacheHits={} blocks={} circuitTripped={} totalMs={} waitMs={} networkMs={} retryBackoffMs={} parseMs={} avgDelayMs={} endDelayMs={}",
+                    modeLabel, totalStudents, m.httpRequests(), m.cacheHits(), m.blocks(), m.circuitTripped(),
+                    m.totalMs(), m.waitMs(), m.networkMs(), m.retryBackoffMs(), m.parseMs(),
+                    m.avgDelayMs(), m.endDelayMs()
+            );
+        }
+    }
+
+    public record RunMetrics(
+            long totalMs,
+            long waitMs,
+            long networkMs,
+            long retryBackoffMs,
+            long parseMs,
+            int httpRequests,
+            int cacheHits,
+            int blocks,
+            long avgDelayMs,
+            long endDelayMs,
+            boolean circuitTripped
+    ) {
+    }
+
     public record ProfileFetchResult(boolean found, String html, String errorReason, CellStatus statusType) {
+    }
+
+    private record ProfileFetchOutcome(
+            ProfileFetchResult result,
+            boolean fromCache,
+            long waitMs,
+            long networkMs,
+            long retryBackoffMs
+    ) {
+    }
+
+    private record DecodedResponse(
+            int statusCode,
+            String body,
+            long waitMs,
+            long networkMs,
+            long retryBackoffMs
+    ) {
     }
 
     private record RatingEntry(String code, String name) {
     }
 
-    private record ParsedProfile(
+    record ParsedProfile(
             boolean validProfile,
             Integer currentRating,
             Integer totalSolved,

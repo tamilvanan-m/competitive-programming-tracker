@@ -26,8 +26,41 @@ public record FetchTaskStatus(
         List<ContestSelection> contests,
         int contestsProcessed,
         int contestsTotal,
-        Map<String, List<ContestStudentResult>> resultsByContest
+        Map<String, List<ContestStudentResult>> resultsByContest,
+        Integer etaSeconds
 ) {
+    /**
+     * Backwards-compatible constructor without live ETA.
+     */
+    public FetchTaskStatus(
+            String taskId,
+            String jobId,
+            String platform,
+            String featureType,
+            String status,
+            int completed,
+            int blockedCount,
+            int retryableCount,
+            int total,
+            String currentStudent,
+            long contestId,
+            String contestName,
+            String contestDate,
+            String endDate,
+            List<ContestStudentResult> results,
+            String errorMessage,
+            List<ContestSelection> contests,
+            int contestsProcessed,
+            int contestsTotal,
+            Map<String, List<ContestStudentResult>> resultsByContest
+    ) {
+        this(
+                taskId, jobId, platform, featureType, status, completed, blockedCount, retryableCount,
+                total, currentStudent, contestId, contestName, contestDate, endDate, results, errorMessage,
+                contests, contestsProcessed, contestsTotal, resultsByContest, null
+        );
+    }
+
     /**
      * Backwards-compatible constructor for callers expecting single-contest status fields.
      */
@@ -52,7 +85,7 @@ public record FetchTaskStatus(
         this(
                 taskId, jobId, platform, featureType, status, completed, blockedCount, retryableCount,
                 total, currentStudent, contestId, contestName, contestDate, endDate, results, errorMessage,
-                List.of(), 0, 0, Map.of()
+                List.of(), 0, 0, Map.of(), null
         );
     }
 }

@@ -59,7 +59,7 @@ export function RankingView({
   const metricTabs = useMemo(
     () => [
       { id: "RATING", label: "Rating (scaled /100)", disabled: false },
-      { id: "SOLVED_ALL_TIME", label: "All-time solved", disabled: false },
+      { id: "SOLVED_ALL_TIME", label: "Problem Solved", disabled: false },
       { id: "SOLVED_DATE_RANGE", label: "Date range solved", disabled: !canUseDateRange },
     ],
     [canUseDateRange]
@@ -566,7 +566,7 @@ export function RankingView({
                   ) : (
                     <>
                       <th className="px-3.5 py-2.5">{activeTab} Handle</th>
-                      <th className="px-3.5 py-2.5">{isRating ? "Rating" : "Problems Solved"}</th>
+                      <th className="px-3.5 py-2.5">{isRating ? "Rating" : "Problem Solved"}</th>
                       {isRating ? <th className="px-3.5 py-2.5">Scaled /100</th> : null}
                     </>
                   )}

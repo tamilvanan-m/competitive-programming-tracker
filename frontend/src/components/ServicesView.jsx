@@ -47,7 +47,7 @@ const MATRIX_COLUMNS = [
   { key: "particularDate", label: "Particular Date (IST)" },
   { key: "dateRange", label: "Date Range (IST)" },
   { key: "rating", label: "Ranking: Rating (scaled /100)" },
-  { key: "allTimeSolved", label: "Ranking: All-time Solved" },
+  { key: "allTimeSolved", label: "Ranking: Problem Solved" },
   { key: "dateRangeSolved", label: "Ranking: Date Range Solved" },
 ];
 

@@ -18,7 +18,7 @@ import { PlatformBadge, PlatformDot, RankBadge, ScoreBar, StatusChip } from "./S
 
 const METRIC_TABS = [
   { id: "rating", label: "Rating", icon: TrendingUp },
-  { id: "solved", label: "Problems Solved", icon: Code2 },
+  { id: "solved", label: "Problem Solved", icon: Code2 },
 ];
 
 function isFailedCell(cellStatus, rawVal) {
@@ -133,7 +133,7 @@ function RankingPanelContent({
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div>
             <h2 className="font-title text-base font-semibold text-ink">
-              Fetching {isRatingTab ? "Rating" : "Problems Solved"} Ranking…
+              Fetching {isRatingTab ? "Rating" : "Problem Solved"} Ranking…
             </h2>
             <p className="text-xs text-ink-muted mt-0.5">
               {task?.currentStep || "Querying selected platforms in parallel with rate-limit pacing."}
@@ -181,7 +181,7 @@ function RankingPanelContent({
         <div className="flex flex-wrap items-start justify-between gap-4">
           <div className="space-y-1 max-w-xl">
             <h2 className="font-title text-base font-semibold text-ink">
-              {isRatingTab ? "Rating ranking not fetched yet" : "Problems solved ranking not fetched yet"}
+              {isRatingTab ? "Rating ranking not fetched yet" : "Problem solved ranking not fetched yet"}
             </h2>
             <p className="text-xs text-ink-muted">
               {tempDeleted
@@ -198,7 +198,7 @@ function RankingPanelContent({
             className="cp-btn-primary py-2 text-xs min-h-[40px] shrink-0"
           >
             <Play className="h-4 w-4" aria-hidden="true" />
-            <span>{isRatingTab ? "Fetch Rating Ranking" : "Fetch Problems Solved"}</span>
+            <span>{isRatingTab ? "Fetch Rating Ranking" : "Fetch Problem Solved"}</span>
           </button>
         </div>
 
@@ -206,7 +206,7 @@ function RankingPanelContent({
           <div className="flex flex-wrap items-end gap-3 border-t border-outline-variant pt-3">
             <div className="flex items-center gap-1.5">
               {[
-                { id: "SOLVED_ALL_TIME", label: "All-time solved" },
+                { id: "SOLVED_ALL_TIME", label: "Problem Solved" },
                 { id: "SOLVED_DATE_RANGE", label: "Date range solved" },
               ].map((opt) => {
                 const active = targetSolvedMetric === opt.id;
@@ -214,6 +214,7 @@ function RankingPanelContent({
                   <button
                     key={opt.id}
                     type="button"
+                    aria-pressed={active}
                     onClick={() => setRankingMetric(opt.id)}
                     className={`rounded-lg border px-2.5 py-1.5 text-xs font-semibold transition ${
                       active
@@ -293,7 +294,7 @@ function RankingPanelContent({
             ))
           ) : (
             <>
-              <span className="cp-pill">{ranking.metricLabel || "Problems Solved"}</span>
+              <span className="cp-pill">{ranking.metricLabel || "Problem Solved"}</span>
               {platforms.map((p) => (
                 <span key={p} className="cp-pill">
                   <PlatformDot platform={p} />
@@ -505,7 +506,7 @@ function RankingPanelContent({
             <>
               <strong className="text-ink">Scoring note:</strong> Total problems solved sums unique accepted problems
               across the {platforms.length} selected platform{platforms.length === 1 ? "" : "s"} (
-              {ranking.metricLabel || "Problems Solved"}). Missing sheet entries count as 0. Students with failed
+              {ranking.metricLabel || "Problem Solved"}). Missing sheet entries count as 0. Students with failed
               fetches are shown as <strong className="text-ink">Incomplete</strong> (never 0).
             </>
           )}

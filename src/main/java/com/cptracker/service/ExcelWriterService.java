@@ -52,6 +52,13 @@ public class ExcelWriterService {
     private static final String DEFAULT_FONT_NAME = "Bookman Old Style";
     private static final short DEFAULT_FONT_SIZE = 11;
     private static final int MAX_HEADER_LENGTH = 60;
+    // Compact column widths matching the reference tracking sheet (1/256th of a character width)
+    private static final int RESULT_COL_WIDTH = Math.round(17.88f * 256);   // ~17.88 chars (Contest, Date, Date Range, Ranking metrics)
+    private static final int RANK_COL_WIDTH = Math.round(7.75f * 256);      // ~7.75 chars
+    private static final int REG_NO_COL_WIDTH = Math.round(18.75f * 256);   // ~18.75 chars
+    private static final int NAME_COL_WIDTH = Math.round(26.75f * 256);     // ~26.75 chars
+    private static final int HANDLE_COL_WIDTH = 22 * 256;                   // 22 chars
+    private static final int NOTES_COL_WIDTH = 24 * 256;                    // 24 chars
     private static final DateTimeFormatter DOT_DATE_FORMAT = DateTimeFormatter.ofPattern("dd.MM.yyyy");
     private static final DateTimeFormatter DD_MM_YYYY_FORMAT = DateTimeFormatter.ofPattern("dd-MM-yyyy");
 
@@ -279,9 +286,8 @@ public class ExcelWriterService {
                     writeContestRowCells(row, startCol, result, yesStyle, noStyle, plainDataStyle, incompleteStyle, errorStyle);
                 }
 
-                int colWidthChars = Math.min(36, Math.max(18, spec.attended().length() + 2));
-                sheet.setColumnWidth(startCol, colWidthChars * 256);
-                sheet.setColumnWidth(startCol + 1, Math.min(36, Math.max(18, spec.solved().length() + 2)) * 256);
+                sheet.setColumnWidth(startCol, RESULT_COL_WIDTH);
+                sheet.setColumnWidth(startCol + 1, RESULT_COL_WIDTH);
             }
         } else {
             int startCol = findFirstEmptyColumns(sheet, 1, formatter);
@@ -308,7 +314,7 @@ public class ExcelWriterService {
                 ContestStudentResult result = byRegNo.get(excelParserService.normalizeKey(regNo));
                 writeSolvedCell(getOrCreateCell(row, startCol), result, plainDataStyle, incompleteStyle, errorStyle);
             }
-            sheet.setColumnWidth(startCol, 24 * 256);
+            sheet.setColumnWidth(startCol, RESULT_COL_WIDTH);
         }
     }
 
@@ -401,9 +407,9 @@ public class ExcelWriterService {
             writeStyledString(dstRow, 2, handle, plainStyle);
         }
 
-        created.setColumnWidth(0, 18 * 256);
-        created.setColumnWidth(1, 26 * 256);
-        created.setColumnWidth(2, 22 * 256);
+        created.setColumnWidth(0, REG_NO_COL_WIDTH);
+        created.setColumnWidth(1, NAME_COL_WIDTH);
+        created.setColumnWidth(2, HANDLE_COL_WIDTH);
         return created;
     }
 
@@ -457,20 +463,19 @@ public class ExcelWriterService {
 
         Row header = sheet.createRow(0);
         int col = 0;
-        writeStyledString(header, col++, "Rank", headerStyle);
-        writeStyledString(header, col++, "Register Number", headerStyle);
-        writeStyledString(header, col++, "Student Name", headerStyle);
+        writeStyledHeaderWithWidth(sheet, header, col++, "Rank", headerStyle, RANK_COL_WIDTH);
+        writeStyledHeaderWithWidth(sheet, header, col++, "Register Number", headerStyle, REG_NO_COL_WIDTH);
+        writeStyledHeaderWithWidth(sheet, header, col++, "Student Name", headerStyle, NAME_COL_WIDTH);
         for (String p : platforms) {
-            writeStyledString(header, col++, p + " Handle", headerStyle);
-            writeStyledString(header, col++, isRating ? p + " Rating" : p + " Solved", headerStyle);
+            writeStyledHeaderWithWidth(sheet, header, col++, p + " Handle", headerStyle, HANDLE_COL_WIDTH);
+            writeStyledHeaderWithWidth(sheet, header, col++, isRating ? p + " Rating" : p + " Solved", headerStyle, RESULT_COL_WIDTH);
             if (isRating) {
-                writeStyledString(header, col++, p + " Scaled (/100)", headerStyle);
+                writeStyledHeaderWithWidth(sheet, header, col++, p + " Scaled (/100)", headerStyle, RESULT_COL_WIDTH);
             }
         }
-        writeStyledString(header, col++, isRating ? "Combined Score (/100)" : "Total Solved", headerStyle);
-        writeStyledString(header, col++, "Notes", headerStyle);
+        writeStyledHeaderWithWidth(sheet, header, col++, isRating ? "Combined Score (/100)" : "Total Solved", headerStyle, RESULT_COL_WIDTH);
+        writeStyledHeaderWithWidth(sheet, header, col++, "Notes", headerStyle, NOTES_COL_WIDTH);
 
-        int totalCols = col;
         List<RankingRow> rows = ranking.combinedRows();
         for (int r = 0; r < rows.size(); r++) {
             RankingRow item = rows.get(r);
@@ -505,8 +510,6 @@ public class ExcelWriterService {
             }
             writeStyledString(row, c++, item.notes(), plainStyle);
         }
-
-        autoSizeRankingSheet(sheet, totalCols);
     }
 
     private void writeSinglePlatformRankingSheet(
@@ -522,17 +525,16 @@ public class ExcelWriterService {
         Sheet sheet = workbook.createSheet(platform + " Ranking");
         Row header = sheet.createRow(0);
         int col = 0;
-        writeStyledString(header, col++, "Rank", headerStyle);
-        writeStyledString(header, col++, "Register Number", headerStyle);
-        writeStyledString(header, col++, "Student Name", headerStyle);
-        writeStyledString(header, col++, platform + " Handle", headerStyle);
-        writeStyledString(header, col++, isRating ? "Rating" : "Problems Solved", headerStyle);
+        writeStyledHeaderWithWidth(sheet, header, col++, "Rank", headerStyle, RANK_COL_WIDTH);
+        writeStyledHeaderWithWidth(sheet, header, col++, "Register Number", headerStyle, REG_NO_COL_WIDTH);
+        writeStyledHeaderWithWidth(sheet, header, col++, "Student Name", headerStyle, NAME_COL_WIDTH);
+        writeStyledHeaderWithWidth(sheet, header, col++, platform + " Handle", headerStyle, HANDLE_COL_WIDTH);
+        writeStyledHeaderWithWidth(sheet, header, col++, isRating ? "Rating" : "Problem Solved", headerStyle, RESULT_COL_WIDTH);
         if (isRating) {
-            writeStyledString(header, col++, "Scaled (/100)", headerStyle);
+            writeStyledHeaderWithWidth(sheet, header, col++, "Scaled (/100)", headerStyle, RESULT_COL_WIDTH);
         }
-        writeStyledString(header, col++, "Notes", headerStyle);
+        writeStyledHeaderWithWidth(sheet, header, col++, "Notes", headerStyle, NOTES_COL_WIDTH);
 
-        int totalCols = col;
         for (int r = 0; r < rows.size(); r++) {
             RankingRow item = rows.get(r);
             Row row = sheet.createRow(r + 1);
@@ -554,8 +556,18 @@ public class ExcelWriterService {
             }
             writeStyledString(row, c++, item.notes(), plainStyle);
         }
+    }
 
-        autoSizeRankingSheet(sheet, totalCols);
+    private void writeStyledHeaderWithWidth(
+            Sheet sheet,
+            Row row,
+            int colIdx,
+            String value,
+            CellStyle style,
+            int widthUnits
+    ) {
+        writeStyledString(row, colIdx, value, style);
+        sheet.setColumnWidth(colIdx, widthUnits);
     }
 
     private void writeStyledString(Row row, int colIdx, String value, CellStyle style) {
@@ -575,14 +587,6 @@ public class ExcelWriterService {
             writeStyledNumber(row, colIdx, Double.parseDouble(rawVal), style);
         } else {
             writeStyledString(row, colIdx, rawVal, style);
-        }
-    }
-
-    private void autoSizeRankingSheet(Sheet sheet, int columnCount) {
-        for (int c = 0; c < columnCount; c++) {
-            sheet.autoSizeColumn(c);
-            int padded = Math.min(12_000, sheet.getColumnWidth(c) + 700);
-            sheet.setColumnWidth(c, padded);
         }
     }
 

@@ -1,14 +1,50 @@
-export async function uploadWorkbook(file, selectedPlatforms) {
+export function uploadWorkbook(file, selectedPlatforms, { onProgress } = {}) {
   const formData = new FormData();
   formData.append("file", file);
   selectedPlatforms.forEach((p) => formData.append("platforms", p));
 
-  const res = await fetch("/api/upload", { method: "POST", body: formData });
-  const data = await res.json().catch(() => ({}));
-  if (!res.ok) {
-    throw new Error(data.error || "Upload failed.");
+  if (typeof onProgress !== "function" || typeof XMLHttpRequest === "undefined") {
+    return fetch("/api/upload", { method: "POST", body: formData }).then(async (res) => {
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        throw new Error(data.error || "Upload failed.");
+      }
+      return data;
+    });
   }
-  return data;
+
+  return new Promise((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    xhr.open("POST", "/api/upload");
+    xhr.responseType = "text";
+
+    xhr.upload.onprogress = (event) => {
+      if (event.lengthComputable && event.total > 0) {
+        const pct = Math.min(92, Math.max(4, Math.round((event.loaded / event.total) * 92)));
+        onProgress(pct);
+      }
+    };
+
+    xhr.onerror = () => reject(new Error("Network error while uploading file."));
+    xhr.onabort = () => reject(new Error("Upload was cancelled."));
+
+    xhr.onload = () => {
+      let data = {};
+      try {
+        data = xhr.responseText ? JSON.parse(xhr.responseText) : {};
+      } catch {
+        data = {};
+      }
+      if (xhr.status >= 200 && xhr.status < 300) {
+        onProgress(100);
+        resolve(data);
+      } else {
+        reject(new Error(data.error || "Upload failed."));
+      }
+    };
+
+    xhr.send(formData);
+  });
 }
 
 export async function deleteJob(jobId) {

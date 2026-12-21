@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { motion } from "framer-motion";
+import { AnimatePresence, motion, useReducedMotion } from "framer-motion";
 import {
   AlertCircle,
   AlertTriangle,
@@ -12,7 +12,6 @@ import {
   ChevronUp,
   Circle,
   CircleDot,
-  CloudUpload,
   FileUp,
   Info,
   Loader2,
@@ -36,10 +35,26 @@ import {
   getTodayIst,
   shiftDateStr,
 } from "../constants";
+import { AnimatedUploadZone } from "./AnimatedUploadZone";
 import { RequiredFormatModal } from "./RequiredFormatModal";
 import { PlatformBadge } from "./StatusChip";
 
 const FEATURE_ORDER = ["contest", "particular-date", "date-range", "ranking"];
+
+const RANKING_OPTION_INFO = {
+  RATING: {
+    title: "Rating rank",
+    text: 'Each platform\'s rating is scaled to 100 using the highest rating in your group, then averaged over the selected platforms to give one score per student. A higher score ranks higher. Unrated students count as 0 in the average. Students are matched by Register Number. A failed fetch shows "Incomplete", never 0.',
+  },
+  SOLVED_ALL_TIME: {
+    title: "Problem solved rank",
+    text: 'Ranks students by the total number of problems they have solved on each selected platform, and adds the counts of the selected platforms for a combined rank. Each problem is counted once. Missing sheet entries count as 0. Students are matched by Register Number. A failed fetch shows "Incomplete", never 0.',
+  },
+  SOLVED_DATE_RANGE: {
+    title: "Date range solved rank",
+    text: 'Ranks students by unique accepted Codeforces problems solved within the selected IST date range. Each problem is counted once. Students are matched by Register Number. A failed fetch shows "Incomplete", never 0.',
+  },
+};
 
 function FeatureIcon({ id, className }) {
   if (id === "contest") return <Trophy className={className} aria-hidden="true" />;
@@ -57,8 +72,11 @@ export function UploadSetupView({
   onSelectFile,
   onClearFile,
   uploading,
+  uploadProgress = 0,
   reparsing,
   uploadError,
+  onDismissUploadError,
+  onRetryUpload,
   preview,
   activeJobId,
   unparsedSelected,
@@ -93,7 +111,7 @@ export function UploadSetupView({
   setRankingEndDate,
   onSelectCodeforcesOnly,
 }) {
-  const [dragging, setDragging] = useState(false);
+  const prefersReducedMotion = useReducedMotion();
   const [formatDialogOpen, setFormatDialogOpen] = useState(false);
   const formatChipRef = useRef(null);
   const leftColRef = useRef(null);
@@ -241,104 +259,20 @@ export function UploadSetupView({
               </button>
             </div>
 
-            {/* Dropzone */}
-            <label
-              htmlFor="excel-upload"
-              onDragOver={(e) => {
-                e.preventDefault();
-                setDragging(true);
-              }}
-              onDragLeave={() => setDragging(false)}
-              onDrop={(e) => {
-                e.preventDefault();
-                setDragging(false);
-                const dropped = e.dataTransfer?.files?.[0];
-                if (dropped) onSelectFile(dropped);
-              }}
-              className={`rounded-xl border-2 border-dashed p-7 text-center flex flex-col items-center justify-center gap-2 cursor-pointer transition-colors duration-150 focus-within:outline focus-within:outline-2 focus-within:outline-offset-2 focus-within:outline-primary ${
-                dragging
-                  ? "border-primary bg-primary-tint"
-                  : "border-outline-variant bg-surface-low hover:border-primary hover:bg-primary-tint/70"
-              }`}
-            >
-              <span className="inline-flex h-12 w-12 items-center justify-center rounded-full bg-primary-tint text-primary">
-                <CloudUpload className="h-6 w-6" aria-hidden="true" />
-              </span>
-              <div>
-                <p className="text-sm font-semibold text-ink">Drop your .xlsx file here, or click to browse</p>
-              </div>
-              <input
-                id="excel-upload"
-                type="file"
-                accept=".xlsx"
-                onChange={(e) => {
-                  const file = e.target.files?.[0];
-                  if (file) onSelectFile(file);
-                  e.target.value = "";
-                }}
-                className="sr-only"
-              />
-            </label>
-
-            {/* Attached Real File Pill */}
-            {selectedFile || preview ? (
-              <div className="rounded-xl border border-outline-variant bg-surface-low px-4 py-2.5 flex flex-wrap items-center justify-between gap-2">
-                <div className="flex items-center gap-2.5 min-w-0">
-                  <CheckCircle2
-                    className={`h-5 w-5 shrink-0 ${preview && activeJobId ? "text-success" : "text-primary"}`}
-                    aria-hidden="true"
-                  />
-                  <div className="min-w-0">
-                    <p className="font-mono text-xs sm:text-sm font-medium text-ink truncate">
-                      {selectedFile?.name || preview?.filename}
-                    </p>
-                    <p className="text-xs text-ink-muted tabular-nums">
-                      {preview && activeJobId && (!selectedFile || selectedFile.name === preview.filename)
-                        ? `${studentCount} students detected${selectedFile ? ` · ${formatFileSize(selectedFile.size)}` : ""}`
-                        : selectedFile
-                          ? `Ready to parse · ${formatFileSize(selectedFile.size)}`
-                          : "Previous upload cleared from server"}
-                    </p>
-                  </div>
-                </div>
-                <div className="flex items-center gap-2 shrink-0">
-                  {preview && activeJobId && unparsedSelected.length === 0 ? (
-                    <span className="inline-flex items-center rounded-full bg-success-container px-2.5 py-0.5 text-xs font-semibold text-on-success-container">
-                      Parsed
-                    </span>
-                  ) : tempDeleted ? (
-                    <span className="inline-flex items-center rounded-full bg-warning-container px-2.5 py-0.5 text-xs font-semibold text-on-warning-container">
-                      Re-upload needed
-                    </span>
-                  ) : (
-                    <span className="inline-flex items-center rounded-full bg-info-container px-2.5 py-0.5 text-xs font-semibold text-on-info-container">
-                      Pending
-                    </span>
-                  )}
-                  {selectedFile && !uploading && !reparsing ? (
-                    <button
-                      type="button"
-                      onClick={onClearFile}
-                      aria-label="Remove selected file"
-                      className="rounded-md p-1 text-ink-subtle hover:bg-surface-container hover:text-ink"
-                    >
-                      <X className="h-4 w-4" aria-hidden="true" />
-                    </button>
-                  ) : null}
-                </div>
-              </div>
-            ) : null}
-
-            {/* Real Upload Validation Error */}
-            {uploadError ? (
-              <div
-                role="alert"
-                className="flex items-start gap-2.5 rounded-xl border border-error/30 bg-error-container px-3.5 py-2.5 text-xs sm:text-sm text-on-error-container"
-              >
-                <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" aria-hidden="true" />
-                <span>{uploadError}</span>
-              </div>
-            ) : null}
+            {/* Fixed-height Animated Upload Dropzone (all 6 states inside, card never expands) */}
+            <AnimatedUploadZone
+              selectedFile={selectedFile}
+              preview={preview}
+              activeJobId={activeJobId}
+              unparsedSelected={unparsedSelected}
+              uploading={uploading || reparsing}
+              uploadProgress={uploadProgress}
+              uploadError={uploadError}
+              onSelectFile={onSelectFile}
+              onClearFile={onClearFile}
+              onRetry={onRetryUpload}
+              onDismissError={onDismissUploadError}
+            />
           </article>
 
           {/* Card 2: Select Platforms */}
@@ -825,33 +759,39 @@ export function UploadSetupView({
                 </div>
               ) : null}
 
-              {selectedFeature === "ranking" ? (
+              {selectedFeature === "ranking" ? (() => {
+                const activeInfoKey =
+                  rankingMetric === "SOLVED_DATE_RANGE" && isCfOnly ? "SOLVED_DATE_RANGE" : rankingMetric === "SOLVED_ALL_TIME" ? "SOLVED_ALL_TIME" : "RATING";
+                const infoCopy = RANKING_OPTION_INFO[activeInfoKey];
+                return (
                 <div className="space-y-3">
-                  <div className="flex items-start gap-2">
-                    <Info className="mt-0.5 h-4 w-4 shrink-0 text-primary" aria-hidden="true" />
-                    <p className="text-xs text-ink-muted">
-                      Ranks students by Register Number across selected platforms (Rating scaled to 100 and averaged; failed cells show Incomplete, never 0).
-                    </p>
-                  </div>
-
-                  <div className="flex flex-wrap gap-1.5">
+                  <div className="flex flex-wrap gap-1.5" role="group" aria-label="Ranking metric options">
                     {[
                       { id: "RATING", label: "Rating (/100)" },
-                      { id: "SOLVED_ALL_TIME", label: "All-time solved" },
+                      { id: "SOLVED_ALL_TIME", label: "Problem Solved" },
                       { id: "SOLVED_DATE_RANGE", label: "Date range solved", locked: !isCfOnly },
                     ].map((opt) => {
                       if (opt.locked) {
                         return (
-                          <button
-                            key={opt.id}
-                            type="button"
-                            disabled
-                            title="Date range solved ranking is supported for Codeforces only"
-                            className="cp-locked-hatch inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-[11px] font-semibold"
-                          >
-                            <Lock className="h-3 w-3" aria-hidden="true" />
-                            <span>{opt.label}</span>
-                          </button>
+                          <div key={opt.id} className="group relative inline-flex">
+                            <button
+                              type="button"
+                              aria-disabled="true"
+                              aria-describedby="date-range-solved-lock-tip"
+                              onClick={(e) => e.preventDefault()}
+                              className="cp-locked-hatch inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-[11px] font-semibold focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary"
+                            >
+                              <Lock className="h-3 w-3" aria-hidden="true" />
+                              <span>{opt.label}</span>
+                            </button>
+                            <span
+                              id="date-range-solved-lock-tip"
+                              role="tooltip"
+                              className="pointer-events-none invisible absolute top-full right-0 z-30 mt-1.5 w-60 rounded-lg border border-outline-variant bg-ink px-2.5 py-1.5 text-[11px] font-medium leading-snug text-canvas opacity-0 shadow-lg transition-opacity duration-150 group-hover:visible group-hover:opacity-100 group-focus-within:visible group-focus-within:opacity-100"
+                            >
+                              Needs Codeforces, because only Codeforces provides full dated submission history.
+                            </span>
+                          </div>
                         );
                       }
                       const active = rankingMetric === opt.id;
@@ -859,8 +799,9 @@ export function UploadSetupView({
                         <button
                           key={opt.id}
                           type="button"
+                          aria-pressed={active}
                           onClick={() => setRankingMetric(opt.id)}
-                          className={`rounded-lg border px-2.5 py-1.5 text-[11px] font-semibold transition ${
+                          className={`rounded-lg border px-2.5 py-1.5 text-[11px] font-semibold transition focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary ${
                             active
                               ? "border-primary bg-primary text-on-primary"
                               : "border-outline-variant bg-card text-ink-muted hover:border-primary hover:text-ink"
@@ -870,6 +811,27 @@ export function UploadSetupView({
                         </button>
                       );
                     })}
+                  </div>
+
+                  {/* Dynamic Info Box (min-height prevents layout jump when switching chips) */}
+                  <div
+                    aria-live="polite"
+                    className="min-h-[82px] rounded-xl border border-outline-variant bg-card px-3 py-2 flex items-start gap-2"
+                  >
+                    <Info className="mt-0.5 h-3.5 w-3.5 shrink-0 text-primary" aria-hidden="true" />
+                    <AnimatePresence mode="wait" initial={false}>
+                      <motion.div
+                        key={activeInfoKey}
+                        initial={prefersReducedMotion ? false : { opacity: 0 }}
+                        animate={{ opacity: 1 }}
+                        exit={prefersReducedMotion ? { opacity: 0 } : { opacity: 0 }}
+                        transition={{ duration: prefersReducedMotion ? 0 : 0.14 }}
+                        className="min-w-0 text-[11px] leading-[1.45] text-ink-muted"
+                      >
+                        <p className="font-semibold text-ink">{infoCopy.title}</p>
+                        <p className="mt-0.5">{infoCopy.text}</p>
+                      </motion.div>
+                    </AnimatePresence>
                   </div>
 
                   {!isCfOnly && hasCF ? (
@@ -913,7 +875,8 @@ export function UploadSetupView({
                     </div>
                   ) : null}
                 </div>
-              ) : null}
+                );
+              })() : null}
             </div>
             </div>
 

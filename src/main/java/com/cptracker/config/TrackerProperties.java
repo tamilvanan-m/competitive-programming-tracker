@@ -24,8 +24,13 @@ public class TrackerProperties {
     private long leetcodeRequestDelayMs = 1000;
     private int leetcodeContestCacheMinutes = 10;
     private String codechefBaseUrl = "https://www.codechef.com";
-    private long codechefRequestDelayMs = 2500;
-    private long codechefRequestJitterMs = 500;
+    private long codechefRequestDelayMs = 1200;
+    private long codechefRequestJitterMs = 300;
+    private long codechefMinDelayMs = 800;
+    private long codechefMaxDelayMs = 6000;
+    private int codechefSpeedupStreak = 10;
+    private double codechefSpeedupFactor = 0.9;
+    private int codechefCircuitBreakerLimit = 4;
     private List<Long> codechefBlockBackoffMs = List.of(10_000L, 30_000L, 60_000L);
     private int codechefContestCacheMinutes = 10;
 
@@ -155,6 +160,46 @@ public class TrackerProperties {
 
     public void setCodechefRequestJitterMs(long codechefRequestJitterMs) {
         this.codechefRequestJitterMs = codechefRequestJitterMs;
+    }
+
+    public long getCodechefMinDelayMs() {
+        return codechefMinDelayMs;
+    }
+
+    public void setCodechefMinDelayMs(long codechefMinDelayMs) {
+        this.codechefMinDelayMs = codechefMinDelayMs;
+    }
+
+    public long getCodechefMaxDelayMs() {
+        return codechefMaxDelayMs;
+    }
+
+    public void setCodechefMaxDelayMs(long codechefMaxDelayMs) {
+        this.codechefMaxDelayMs = codechefMaxDelayMs;
+    }
+
+    public int getCodechefSpeedupStreak() {
+        return codechefSpeedupStreak;
+    }
+
+    public void setCodechefSpeedupStreak(int codechefSpeedupStreak) {
+        this.codechefSpeedupStreak = codechefSpeedupStreak;
+    }
+
+    public double getCodechefSpeedupFactor() {
+        return codechefSpeedupFactor;
+    }
+
+    public void setCodechefSpeedupFactor(double codechefSpeedupFactor) {
+        this.codechefSpeedupFactor = codechefSpeedupFactor;
+    }
+
+    public int getCodechefCircuitBreakerLimit() {
+        return codechefCircuitBreakerLimit;
+    }
+
+    public void setCodechefCircuitBreakerLimit(int codechefCircuitBreakerLimit) {
+        this.codechefCircuitBreakerLimit = codechefCircuitBreakerLimit;
     }
 
     public List<Long> getCodechefBlockBackoffMs() {

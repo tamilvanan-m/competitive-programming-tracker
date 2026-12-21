@@ -78,7 +78,7 @@ export function StudentPreviewView({
       rankingMetric === "RATING"
         ? "Rating (scaled /100)"
         : rankingMetric === "SOLVED_ALL_TIME"
-          ? "All-time solved"
+          ? "Problem Solved"
           : `Date range solved (${rankingStartDate || "—"} to ${rankingEndDate || "—"})`;
     modeSummary = metricName;
   }

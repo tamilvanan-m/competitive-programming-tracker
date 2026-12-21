@@ -296,3 +296,16 @@
     0 1px 0 rgba(255, 255, 255, 0.04) inset,
     0 16px 36px -14px rgba(0, 0, 0, 0.55);
 }
+
+/* Upload drop zone drag-over glow */
+.cp-upload-glow {
+  box-shadow:
+    0 0 0 4px rgb(var(--primary) / 0.14),
+    0 12px 26px -12px rgb(var(--primary) / 0.36);
+}
+
+.dark .cp-upload-glow {
+  box-shadow:
+    0 0 0 4px rgb(var(--primary) / 0.22),
+    0 12px 28px -10px rgb(var(--primary) / 0.32);
+}

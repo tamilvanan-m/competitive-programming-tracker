@@ -62,7 +62,7 @@ export function RankingCard({ jobId, filename, availablePlatforms, onTempDeleted
     }
     if (metric === "SOLVED_DATE_RANGE") {
       if (selectedPlatforms.length !== 1 || selectedPlatforms[0] !== "Codeforces") {
-        setError("Date Range solved ranking is only supported for Codeforces. Uncheck other platforms or choose Rating / All-time Solved.");
+        setError("Date Range solved ranking is only supported for Codeforces. Uncheck other platforms or choose Rating / Problem Solved.");
         return;
       }
       if (!startDate || !endDate) {
@@ -236,8 +236,8 @@ export function RankingCard({ jobId, filename, availablePlatforms, onTempDeleted
             <label className="mb-1.5 block text-xs font-semibold uppercase tracking-wide text-ink-muted">Rank By</label>
             <select value={metric} onChange={(e) => setMetric(e.target.value)} className="cp-input w-full">
               <option value="RATING">Rating (Scaled to 100 &amp; Averaged)</option>
-              <option value="SOLVED_ALL_TIME">Problems Solved (All-time)</option>
-              <option value="SOLVED_DATE_RANGE">Problems Solved (Date Range IST — Codeforces only)</option>
+              <option value="SOLVED_ALL_TIME">Problem Solved</option>
+              <option value="SOLVED_DATE_RANGE">Problem Solved (Date Range IST — Codeforces only)</option>
             </select>
           </div>
           <button type="button" disabled={running} onClick={startRanking} className="cp-btn-primary">
@@ -405,7 +405,7 @@ export function RankingCard({ jobId, filename, availablePlatforms, onTempDeleted
                   ) : (
                     <>
                       <th className="px-3.5 py-2.5">{activeTab} Handle</th>
-                      <th className="px-3.5 py-2.5">{isRating ? "Rating" : "Problems Solved"}</th>
+                      <th className="px-3.5 py-2.5">{isRating ? "Rating" : "Problem Solved"}</th>
                       {isRating ? <th className="px-3.5 py-2.5">Scaled (/100)</th> : null}
                     </>
                   )}

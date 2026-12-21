@@ -91,7 +91,7 @@ export function PreviewProgressView({
       rankingMetric === "RATING"
         ? "Rating"
         : rankingMetric === "SOLVED_ALL_TIME"
-          ? "All-time solved"
+          ? "Problem Solved"
           : `Date range solved (${rankingStartDate || "—"} to ${rankingEndDate || "—"})`;
     contextSummary = `Ranking: ${metricLabel}`;
   }
@@ -363,6 +363,7 @@ export function PreviewProgressView({
                   }
                   retryableCount={retryable}
                   retrying={isRunning}
+                  etaSeconds={t?.etaSeconds ?? null}
                   onRetry={() => onRetryContestPlatform(platform)}
                   layout={cardLayout}
                 />
@@ -408,6 +409,7 @@ export function PreviewProgressView({
                 blockedCount={p.blockedCount || 0}
                 remainingCount={p.remaining ?? handleCount}
                 total={p.total || handleCount}
+                etaSeconds={p.etaSeconds ?? null}
                 detail={p.status === "RUNNING" ? p.currentStudent : null}
                 retryableCount={
                   p.retryableCount ??

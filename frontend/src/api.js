@@ -16,9 +16,9 @@ function buildHttpErrorMessage(status, data, fallback) {
   return status ? `${fallback} (HTTP ${status})` : fallback;
 }
 
-function uploadWorkbookOnce(file, selectedPlatforms, onProgress, forceFetch = false) {
+function uploadWorkbookOnce(filePayload, fileName, selectedPlatforms, onProgress, forceFetch = false) {
   const formData = new FormData();
-  formData.append("file", file);
+  formData.append("file", filePayload, fileName);
   selectedPlatforms.forEach((p) => formData.append("platforms", p));
 
   if (forceFetch || typeof onProgress !== "function" || typeof XMLHttpRequest === "undefined") {
@@ -92,14 +92,29 @@ function uploadWorkbookOnce(file, selectedPlatforms, onProgress, forceFetch = fa
 }
 
 export async function uploadWorkbook(file, selectedPlatforms, { onProgress } = {}) {
+  // Materialize the picked file into an in-memory Blob once before uploading.
+  // On Android Chrome / iOS Safari, files from Drive/WhatsApp/Files are lazy content-URI streams
+  // that frequently fail XHR with network errors or ERR_UPLOAD_FILE_CHANGED on retries.
+  let filePayload = file;
+  const fileName = file?.name || "workbook.xlsx";
+  if (file && typeof file.arrayBuffer === "function") {
+    try {
+      const buffer = await file.arrayBuffer();
+      const mimeType =
+        file.type || "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet";
+      filePayload = new Blob([buffer], { type: mimeType });
+    } catch {
+      // Fall back to the original File object if the browser cannot buffer it.
+    }
+  }
+
   const retryDelaysMs = [1000, 2500];
   let lastError;
   for (let attempt = 0; attempt <= retryDelaysMs.length; attempt++) {
     try {
-      // On mobile browsers (Android Chrome / iOS Safari), XHR can fail on content-URI files;
-      // fall back to fetch() automatically on retry.
+      // Fall back to fetch() automatically on retry for mobile browser compatibility.
       const useFetch = attempt >= 1;
-      return await uploadWorkbookOnce(file, selectedPlatforms, onProgress, useFetch);
+      return await uploadWorkbookOnce(filePayload, fileName, selectedPlatforms, onProgress, useFetch);
     } catch (err) {
       lastError = err;
       const shouldRetry = err?.isNetworkError || isRetryableStatus(err?.status);

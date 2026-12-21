@@ -11,7 +11,7 @@ import java.util.List;
 public class TrackerProperties {
 
     private String tempDir = "temp-jobs";
-    private long maxFileSizeBytes = 2L * 1024 * 1024;
+    private long maxFileSizeBytes = 5L * 1024 * 1024;
     private int maxRowsPerSheet = 200;
     private int maxTotalRows = 600;
     private int uploadRateLimit = 5;

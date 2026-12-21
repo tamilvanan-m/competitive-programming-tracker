@@ -535,6 +535,7 @@ public class TrackerController {
             return ResponseEntity.status(HttpStatus.NOT_FOUND)
                     .body(Map.of("error", "Task not found or expired."));
         }
+        jobStorageService.touchJob(status.jobId());
         return ResponseEntity.ok(status);
     }
 
@@ -616,13 +617,12 @@ public class TrackerController {
         ExcelWriterService.WriteOutcome outcome =
                 excelWriterService.writeMultipleTasksWithReport(inputFile, pairs, action);
 
-        platformQueueService.removeTasksForJob(jobId);
-        rankingService.removeTasksForJob(jobId);
-        jobStorageService.deleteJob(jobId);
+        jobStorageService.touchJob(jobId);
 
         String downloadName = buildUpdatedFilename(filename, "_updated.xlsx");
         ResponseEntity.BodyBuilder builder = ResponseEntity.ok()
                 .header(HttpHeaders.CONTENT_DISPOSITION, "attachment; filename=\"" + downloadName + "\"")
+                .header("X-Job-Deleted", "false")
                 .contentType(MediaType.parseMediaType(
                         "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
                 ));
@@ -667,18 +667,12 @@ public class TrackerController {
         ExcelWriterService.WriteOutcome outcome =
                 excelWriterService.writeResultsWithReport(inputFile, targetPlatform, task, action);
 
-        boolean hasOthers = platformQueueService.hasOtherPlatformTasks(jobId, targetPlatform);
-        platformQueueService.removeTasksForJobAndPlatform(jobId, targetPlatform);
-        if (!hasOthers) {
-            platformQueueService.removeTasksForJob(jobId);
-            rankingService.removeTasksForJob(jobId);
-            jobStorageService.deleteJob(jobId);
-        }
+        jobStorageService.touchJob(jobId);
 
         String downloadName = buildUpdatedFilename(filename, "_updated.xlsx");
         ResponseEntity.BodyBuilder builder = ResponseEntity.ok()
                 .header(HttpHeaders.CONTENT_DISPOSITION, "attachment; filename=\"" + downloadName + "\"")
-                .header("X-Job-Deleted", hasOthers ? "false" : "true")
+                .header("X-Job-Deleted", "false")
                 .contentType(MediaType.parseMediaType(
                         "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
                 ));
@@ -800,6 +794,7 @@ public class TrackerController {
             return ResponseEntity.status(HttpStatus.NOT_FOUND)
                     .body(Map.of("error", "Ranking task not found or expired."));
         }
+        jobStorageService.touchJob(status.jobId());
         return ResponseEntity.ok(status);
     }
 
@@ -830,13 +825,12 @@ public class TrackerController {
 
         byte[] rankingBytes = excelWriterService.buildRankingWorkbook(task.ranking());
 
-        platformQueueService.removeTasksForJob(jobId);
-        rankingService.removeTasksForJob(jobId);
-        jobStorageService.deleteJob(jobId);
+        jobStorageService.touchJob(jobId);
 
         String downloadName = buildUpdatedFilename(filename, "_ranking.xlsx");
         return ResponseEntity.ok()
                 .header(HttpHeaders.CONTENT_DISPOSITION, "attachment; filename=\"" + downloadName + "\"")
+                .header("X-Job-Deleted", "false")
                 .contentType(MediaType.parseMediaType(
                         "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
                 ))

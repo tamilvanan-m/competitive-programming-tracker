@@ -26,6 +26,7 @@ import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 import java.util.function.Function;
 
 /**
@@ -97,7 +98,7 @@ public class PlatformQueueService {
         );
         tasks.put(taskId, state);
 
-        codeforcesExecutor.submit(() -> runSingleModeStudentTask(state, students, null, student -> {
+        state.setFuture(codeforcesExecutor.submit(() -> runSingleModeStudentTask(state, students, null, student -> {
             String handle = student.getUsernames().getOrDefault("Codeforces", "");
             return codeforcesClient.fetchSolvedInIstRange(
                     startDate,
@@ -106,7 +107,7 @@ public class PlatformQueueService {
                     student.getDisplayName(),
                     handle
             );
-        }));
+        })));
         return state.snapshot();
     }
 
@@ -182,20 +183,20 @@ public class PlatformQueueService {
             targetsByReg.put(s.getRegisterNumber(), sorted);
         }
 
-        submitPlatformTask(platform, () -> runMultiContestTask(state, students, targetsByReg));
+        state.setFuture(submitPlatformTask(platform, () -> runMultiContestTask(state, students, targetsByReg)));
         return state.snapshot();
     }
 
     /**
      * Submits work to the single-thread queue for the given platform so platforms run in parallel without shared locks.
      */
-    public void submitPlatformTask(String platform, Runnable work) {
+    public Future<?> submitPlatformTask(String platform, Runnable work) {
         if ("Codeforces".equals(platform)) {
-            codeforcesExecutor.submit(work);
+            return codeforcesExecutor.submit(work);
         } else if ("LeetCode".equals(platform)) {
-            leetcodeExecutor.submit(work);
+            return leetcodeExecutor.submit(work);
         } else {
-            codechefExecutor.submit(work);
+            return codechefExecutor.submit(work);
         }
     }
 
@@ -249,7 +250,7 @@ public class PlatformQueueService {
             );
             tasks.put(retryTaskId, retryState);
 
-            submitPlatformTask(prev.platform, () -> runMultiContestTask(retryState, retryStudents, retryContestsByReg));
+            retryState.setFuture(submitPlatformTask(prev.platform, () -> runMultiContestTask(retryState, retryStudents, retryContestsByReg)));
             return retryState.snapshot();
         }
 
@@ -282,7 +283,7 @@ public class PlatformQueueService {
 
         LocalDate start = LocalDate.parse(prev.contestDate);
         LocalDate end = prev.endDate != null && !prev.endDate.isBlank() ? LocalDate.parse(prev.endDate) : start;
-        codeforcesExecutor.submit(() -> runSingleModeStudentTask(retryState, retryStudents, baseByReg, student ->
+        retryState.setFuture(codeforcesExecutor.submit(() -> runSingleModeStudentTask(retryState, retryStudents, baseByReg, student ->
                 codeforcesClient.fetchSolvedInIstRange(
                         start,
                         end,
@@ -290,7 +291,7 @@ public class PlatformQueueService {
                         student.getDisplayName(),
                         student.getUsernames().getOrDefault("Codeforces", "")
                 )
-        ));
+        )));
         return retryState.snapshot();
     }
 
@@ -306,7 +307,14 @@ public class PlatformQueueService {
      * Removes any task results belonging to a deleted upload job.
      */
     public void removeTasksForJob(String jobId) {
-        tasks.entrySet().removeIf(entry -> entry.getValue().jobId.equals(jobId));
+        tasks.entrySet().removeIf(entry -> {
+            TaskState state = entry.getValue();
+            if (state.jobId.equals(jobId)) {
+                state.cancel();
+                return true;
+            }
+            return false;
+        });
     }
 
     /**
@@ -376,8 +384,8 @@ public class PlatformQueueService {
             }
 
             for (UnifiedStudent student : studentsToProcess) {
-                if (Thread.currentThread().isInterrupted()) {
-                    state.markFailed("Task was interrupted.");
+                if (state.cancelled || Thread.currentThread().isInterrupted()) {
+                    state.markFailed("Task was cancelled.");
                     return;
                 }
                 if (jobStorageService.getJobDir(state.jobId) == null) {
@@ -483,8 +491,8 @@ public class PlatformQueueService {
         state.markRunning();
         try {
             for (UnifiedStudent student : students) {
-                if (Thread.currentThread().isInterrupted()) {
-                    state.markFailed("Task was interrupted.");
+                if (state.cancelled || Thread.currentThread().isInterrupted()) {
+                    state.markFailed("Task was cancelled.");
                     return;
                 }
                 if (jobStorageService.getJobDir(state.jobId) == null) {
@@ -578,8 +586,25 @@ public class PlatformQueueService {
         private String errorMessage = null;
         private final List<ContestStudentResult> singleResults = new ArrayList<>();
         private final Map<String, Map<String, ContestStudentResult>> resultsByContest = new LinkedHashMap<>();
+        private volatile boolean cancelled = false;
+        private volatile Future<?> future = null;
         private CodeChefClient.RunSession codeChefSession = null;
         private Instant updatedAt = Instant.now();
+
+        private void setFuture(Future<?> future) {
+            this.future = future;
+            if (cancelled && future != null) {
+                future.cancel(true);
+            }
+        }
+
+        private void cancel() {
+            this.cancelled = true;
+            Future<?> running = this.future;
+            if (running != null) {
+                running.cancel(true);
+            }
+        }
 
         private TaskState(
                 String taskId,

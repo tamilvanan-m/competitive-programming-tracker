@@ -187,7 +187,7 @@ export function AnimatedUploadZone({
         ref={inputRef}
         id="excel-upload"
         type="file"
-        accept=".xlsx,.csv"
+        accept=".xlsx,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet,.csv"
         onChange={(e) => {
           const file = e.target.files?.[0];
           if (file) onSelectFile(file);

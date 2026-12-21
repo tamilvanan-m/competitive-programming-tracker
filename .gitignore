@@ -13,6 +13,8 @@ temp-jobs/
 *.xls
 *.xlsm
 *.csv
+!src/main/resources/static/samples/*.xlsx
+!sample-excel/*.xlsx
 
 # Environment files and secrets
 .env

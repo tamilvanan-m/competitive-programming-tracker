@@ -16,7 +16,7 @@ public class TrackerProperties {
     private int maxTotalRows = 600;
     private int uploadRateLimit = 5;
     private int uploadRateWindowSeconds = 60;
-    private int jobTtlMinutes = 15;
+    private int jobTtlMinutes = 120;
     private String codeforcesApiBaseUrl = "https://codeforces.com/api";
     private long codeforcesRequestDelayMs = 2100;
     private int codeforcesContestCacheMinutes = 10;

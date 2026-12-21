@@ -27,6 +27,8 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.Future;
 
 /**
  * Orchestrates parallel per-platform ranking fetches and computes per-platform and combined rankings.
@@ -111,9 +113,10 @@ public class RankingService {
         state.markRunning();
         for (String platform : platforms) {
             List<UnifiedStudent> platStudents = studentsByPlatform.get(platform);
-            platformQueueService.submitPlatformTask(platform, () ->
+            Future<?> f = platformQueueService.submitPlatformTask(platform, () ->
                     runPlatformRankingWorker(state, platform, platStudents, startDate, endDate)
             );
+            state.addFuture(f);
         }
         return state.snapshot();
     }
@@ -171,9 +174,10 @@ public class RankingService {
         retryState.markRunning();
         for (String platform : activePlatforms) {
             List<UnifiedStudent> platStudents = retryByPlatform.get(platform);
-            platformQueueService.submitPlatformTask(platform, () ->
+            Future<?> f = platformQueueService.submitPlatformTask(platform, () ->
                     runPlatformRankingWorker(retryState, platform, platStudents, start, end)
             );
+            retryState.addFuture(f);
         }
 
         return retryState.snapshot();
@@ -191,7 +195,14 @@ public class RankingService {
      * Removes ranking task snapshots belonging to a deleted upload job.
      */
     public void removeTasksForJob(String jobId) {
-        tasks.entrySet().removeIf(entry -> entry.getValue().jobId.equals(jobId));
+        tasks.entrySet().removeIf(entry -> {
+            RankingTaskState state = entry.getValue();
+            if (state.jobId.equals(jobId)) {
+                state.cancel();
+                return true;
+            }
+            return false;
+        });
     }
 
     /**
@@ -308,8 +319,8 @@ public class RankingService {
             }
 
             for (UnifiedStudent student : platStudents) {
-                if (Thread.currentThread().isInterrupted()) {
-                    state.markPlatformFailed(platform, "Task was interrupted.");
+                if (state.cancelled || Thread.currentThread().isInterrupted()) {
+                    state.markPlatformFailed(platform, "Task was cancelled.");
                     return;
                 }
                 if (jobStorageService.getJobDir(state.jobId) == null) {
@@ -747,7 +758,26 @@ public class RankingService {
         private final Map<String, Map<String, StudentPlatformStats>> statsByPlatform = new LinkedHashMap<>();
         private RankingResult ranking;
         private String errorMessage = "";
+        private volatile boolean cancelled = false;
+        private final List<Future<?>> futures = new CopyOnWriteArrayList<>();
         private Instant updatedAt = Instant.now();
+
+        private void addFuture(Future<?> future) {
+            if (future == null) {
+                return;
+            }
+            futures.add(future);
+            if (cancelled) {
+                future.cancel(true);
+            }
+        }
+
+        private void cancel() {
+            this.cancelled = true;
+            for (Future<?> f : futures) {
+                f.cancel(true);
+            }
+        }
 
         private RankingTaskState(
                 String taskId,

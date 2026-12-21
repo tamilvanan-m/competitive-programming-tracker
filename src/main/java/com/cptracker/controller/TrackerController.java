@@ -495,19 +495,22 @@ public class TrackerController {
         }
 
         jobStorageService.touchJob(jobId);
+        List<String> requestedPlatforms = new ArrayList<>();
+        for (String platform : ExcelParserService.SUPPORTED_PLATFORMS) {
+            if (grouped.containsKey(platform) && !grouped.get(platform).isEmpty()) {
+                requestedPlatforms.add(platform);
+            }
+        }
         Map<String, FetchTaskStatus> startedTasks = new LinkedHashMap<>();
         try {
-            for (String platform : ExcelParserService.SUPPORTED_PLATFORMS) {
+            ParseResult parsed = excelParserService.parse(
+                    jobId,
+                    inputFile.getFileName().toString(),
+                    inputFile,
+                    requestedPlatforms
+            );
+            for (String platform : requestedPlatforms) {
                 Map<String, ContestSelection> selections = grouped.get(platform);
-                if (selections == null || selections.isEmpty()) {
-                    continue;
-                }
-                ParseResult parsed = excelParserService.parse(
-                        jobId,
-                        inputFile.getFileName().toString(),
-                        inputFile,
-                        List.of(platform)
-                );
                 FetchTaskStatus task = platformQueueService.enqueueMultiContest(
                         jobId,
                         platform,

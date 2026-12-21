@@ -1,4 +1,22 @@
-export function uploadWorkbook(file, selectedPlatforms, { onProgress } = {}) {
+function waitMs(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function isRetryableStatus(status) {
+  return status === 502 || status === 503 || status === 504;
+}
+
+function buildHttpErrorMessage(status, data, fallback) {
+  if (data && typeof data.error === "string" && data.error.trim()) {
+    return data.error;
+  }
+  if (isRetryableStatus(status)) {
+    return `Server is temporarily busy or waking up (HTTP ${status}). Please try again in a few seconds.`;
+  }
+  return status ? `${fallback} (HTTP ${status})` : fallback;
+}
+
+function uploadWorkbookOnce(file, selectedPlatforms, onProgress) {
   const formData = new FormData();
   formData.append("file", file);
   selectedPlatforms.forEach((p) => formData.append("platforms", p));
@@ -7,7 +25,9 @@ export function uploadWorkbook(file, selectedPlatforms, { onProgress } = {}) {
     return fetch("/api/upload", { method: "POST", body: formData }).then(async (res) => {
       const data = await res.json().catch(() => ({}));
       if (!res.ok) {
-        throw new Error(data.error || "Upload failed.");
+        const err = new Error(buildHttpErrorMessage(res.status, data, "Upload failed."));
+        err.status = res.status;
+        throw err;
       }
       return data;
     });
@@ -17,6 +37,7 @@ export function uploadWorkbook(file, selectedPlatforms, { onProgress } = {}) {
     const xhr = new XMLHttpRequest();
     xhr.open("POST", "/api/upload");
     xhr.responseType = "text";
+    xhr.timeout = 60_000;
 
     xhr.upload.onprogress = (event) => {
       if (event.lengthComputable && event.total > 0) {
@@ -25,7 +46,16 @@ export function uploadWorkbook(file, selectedPlatforms, { onProgress } = {}) {
       }
     };
 
-    xhr.onerror = () => reject(new Error("Network error while uploading file."));
+    xhr.onerror = () => {
+      const err = new Error("Network error while uploading file. Please check your connection or try again.");
+      err.isNetworkError = true;
+      reject(err);
+    };
+    xhr.ontimeout = () => {
+      const err = new Error("Upload timed out while waiting for the server. Please try again.");
+      err.isNetworkError = true;
+      reject(err);
+    };
     xhr.onabort = () => reject(new Error("Upload was cancelled."));
 
     xhr.onload = () => {
@@ -39,12 +69,35 @@ export function uploadWorkbook(file, selectedPlatforms, { onProgress } = {}) {
         onProgress(100);
         resolve(data);
       } else {
-        reject(new Error(data.error || "Upload failed."));
+        const err = new Error(buildHttpErrorMessage(xhr.status, data, "Upload failed."));
+        err.status = xhr.status;
+        reject(err);
       }
     };
 
     xhr.send(formData);
   });
+}
+
+export async function uploadWorkbook(file, selectedPlatforms, { onProgress } = {}) {
+  const retryDelaysMs = [1500, 3000];
+  let lastError;
+  for (let attempt = 0; attempt <= retryDelaysMs.length; attempt++) {
+    try {
+      return await uploadWorkbookOnce(file, selectedPlatforms, onProgress);
+    } catch (err) {
+      lastError = err;
+      const shouldRetry = err?.isNetworkError || isRetryableStatus(err?.status);
+      if (!shouldRetry || attempt === retryDelaysMs.length) {
+        throw err;
+      }
+      if (typeof onProgress === "function") {
+        onProgress(6);
+      }
+      await waitMs(retryDelaysMs[attempt]);
+    }
+  }
+  throw lastError;
 }
 
 export async function deleteJob(jobId) {
@@ -64,34 +117,76 @@ export async function lookupContests(platform, date) {
         ? "/api/leetcode/contests"
         : "/api/codechef/contests";
 
-  const res = await fetch(`${endpoint}?date=${encodeURIComponent(date)}`);
-  const data = await res.json().catch(() => ({}));
-  if (!res.ok) {
-    throw new Error(data.error || `Failed to load ${platform} contests.`);
+  for (let attempt = 0; attempt <= 1; attempt++) {
+    try {
+      const res = await fetch(`${endpoint}?date=${encodeURIComponent(date)}`);
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        if (isRetryableStatus(res.status) && attempt === 0) {
+          await waitMs(1500);
+          continue;
+        }
+        throw new Error(buildHttpErrorMessage(res.status, data, `Failed to load ${platform} contests.`));
+      }
+      return data.contests || [];
+    } catch (err) {
+      if (attempt === 0 && err?.name === "TypeError") {
+        await waitMs(1500);
+        continue;
+      }
+      throw err;
+    }
   }
-  return data.contests || [];
 }
 
 export async function postJson(url, payload = {}) {
-  const res = await fetch(url, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(payload),
-  });
-  const data = await res.json().catch(() => ({}));
-  if (!res.ok) {
-    throw new Error(data.error || "Request failed.");
+  for (let attempt = 0; attempt <= 1; attempt++) {
+    try {
+      const res = await fetch(url, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        if (isRetryableStatus(res.status) && attempt === 0) {
+          await waitMs(1500);
+          continue;
+        }
+        throw new Error(buildHttpErrorMessage(res.status, data, "Request failed."));
+      }
+      return data;
+    } catch (err) {
+      if (attempt === 0 && err?.name === "TypeError") {
+        await waitMs(1500);
+        continue;
+      }
+      throw err;
+    }
   }
-  return data;
 }
 
 export async function fetchJson(url) {
-  const res = await fetch(url);
-  const data = await res.json().catch(() => ({}));
-  if (!res.ok) {
-    throw new Error(data.error || "Failed to fetch progress.");
+  for (let attempt = 0; attempt <= 1; attempt++) {
+    try {
+      const res = await fetch(url);
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        if (isRetryableStatus(res.status) && attempt === 0) {
+          await waitMs(1500);
+          continue;
+        }
+        throw new Error(buildHttpErrorMessage(res.status, data, "Failed to fetch progress."));
+      }
+      return data;
+    } catch (err) {
+      if (attempt === 0 && err?.name === "TypeError") {
+        await waitMs(1500);
+        continue;
+      }
+      throw err;
+    }
   }
-  return data;
 }
 
 export async function checkDownloadDuplicates(jobId, taskId) {

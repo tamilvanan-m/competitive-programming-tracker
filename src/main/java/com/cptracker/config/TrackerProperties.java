@@ -24,10 +24,10 @@ public class TrackerProperties {
     private long leetcodeRequestDelayMs = 1000;
     private int leetcodeContestCacheMinutes = 10;
     private String codechefBaseUrl = "https://www.codechef.com";
-    private long codechefRequestDelayMs = 1200;
-    private long codechefRequestJitterMs = 300;
-    private long codechefMinDelayMs = 800;
-    private long codechefMaxDelayMs = 6000;
+    private long codechefRequestDelayMs = 2500;
+    private long codechefRequestJitterMs = 500;
+    private long codechefMinDelayMs = 2500;
+    private long codechefMaxDelayMs = 2500;
     private int codechefSpeedupStreak = 10;
     private double codechefSpeedupFactor = 0.9;
     private int codechefCircuitBreakerLimit = 4;

@@ -58,7 +58,6 @@ public class ExcelWriterService {
     private static final int REG_NO_COL_WIDTH = Math.round(18.75f * 256);   // ~18.75 chars
     private static final int NAME_COL_WIDTH = Math.round(26.75f * 256);     // ~26.75 chars
     private static final int HANDLE_COL_WIDTH = 22 * 256;                   // 22 chars
-    private static final int NOTES_COL_WIDTH = 24 * 256;                    // 24 chars
     private static final DateTimeFormatter DOT_DATE_FORMAT = DateTimeFormatter.ofPattern("dd.MM.yyyy");
     private static final DateTimeFormatter DD_MM_YYYY_FORMAT = DateTimeFormatter.ofPattern("dd-MM-yyyy");
 
@@ -474,7 +473,6 @@ public class ExcelWriterService {
             }
         }
         writeStyledHeaderWithWidth(sheet, header, col++, isRating ? "Combined Score (/100)" : "Total Solved", headerStyle, RESULT_COL_WIDTH);
-        writeStyledHeaderWithWidth(sheet, header, col++, "Notes", headerStyle, NOTES_COL_WIDTH);
 
         List<RankingRow> rows = ranking.combinedRows();
         for (int r = 0; r < rows.size(); r++) {
@@ -508,7 +506,6 @@ public class ExcelWriterService {
             } else {
                 writeStyledNumber(row, c++, Math.round(item.scoreValue()), boldStyle);
             }
-            writeStyledString(row, c++, item.notes(), plainStyle);
         }
     }
 
@@ -533,7 +530,6 @@ public class ExcelWriterService {
         if (isRating) {
             writeStyledHeaderWithWidth(sheet, header, col++, "Scaled (/100)", headerStyle, RESULT_COL_WIDTH);
         }
-        writeStyledHeaderWithWidth(sheet, header, col++, "Notes", headerStyle, NOTES_COL_WIDTH);
 
         for (int r = 0; r < rows.size(); r++) {
             RankingRow item = rows.get(r);
@@ -554,7 +550,6 @@ public class ExcelWriterService {
                     writeStyledString(row, c++, rawVal.isEmpty() ? "Incomplete" : rawVal, errorStyle);
                 }
             }
-            writeStyledString(row, c++, item.notes(), plainStyle);
         }
     }
 

@@ -1365,32 +1365,42 @@ public class StreamingXlsxPatcher {
 
     private int[] detectHeaderRow(Map<Integer, Map<Integer, String>> headerRowValues, String platform) {
         String platformLower = platform.toLowerCase(Locale.ROOT);
+        List<String> userAliases = List.of(
+                platformLower + " id",
+                platformLower + " username",
+                platformLower + " handle",
+                "username", "user name", "handle", "user id"
+        );
         for (int r0 = 0; r0 < MAX_HEADER_SCAN_ROWS; r0++) {
             Map<Integer, String> row = headerRowValues.get(r0);
             if (row == null) {
                 continue;
             }
-            int regIdx = -1;
-            int nameIdx = -1;
-            int userIdx = -1;
+            Map<String, Integer> found = new HashMap<>();
             for (Map.Entry<Integer, String> e : row.entrySet()) {
                 String norm = normalizeHeader(e.getValue());
-                if (norm.isEmpty()) {
-                    continue;
-                }
-                if (regIdx < 0 && matchesAny(norm, REG_NUMBER_ALIASES)) {
-                    regIdx = e.getKey();
-                } else if (nameIdx < 0 && matchesAny(norm, NAME_ALIASES)) {
-                    nameIdx = e.getKey();
-                } else if (userIdx < 0 && (matchesAny(norm, GENERIC_USERNAME_ALIASES) || norm.contains(platformLower))) {
-                    userIdx = e.getKey();
+                if (!norm.isEmpty()) {
+                    found.putIfAbsent(norm, e.getKey());
                 }
             }
+            int regIdx = findFirstAliasCol(found, REG_NUMBER_ALIASES);
+            int nameIdx = findFirstAliasCol(found, NAME_ALIASES);
+            int userIdx = findFirstAliasCol(found, userAliases);
             if (regIdx >= 0 && nameIdx >= 0 && userIdx >= 0) {
                 return new int[]{r0, regIdx, nameIdx, userIdx};
             }
         }
         return null;
+    }
+
+    private static int findFirstAliasCol(Map<String, Integer> found, List<String> aliases) {
+        for (String alias : aliases) {
+            Integer idx = found.get(alias);
+            if (idx != null) {
+                return idx;
+            }
+        }
+        return -1;
     }
 
     private int findExistingContestColumn(ScanState state, int headerRowIdx, ContestHeaderSpec spec) {

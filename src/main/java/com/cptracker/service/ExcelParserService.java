@@ -448,18 +448,17 @@ public class ExcelParserService {
                             if (curRow0 >= MAX_HEADER_SCAN_ROWS) {
                                 break;
                             }
-                            int rCol = -1, nCol = -1, uCol = -1;
+                            Map<String, Integer> foundHeaders = new HashMap<>();
                             for (Map.Entry<Integer, String> e : rowCells.entrySet()) {
                                 String norm = e.getValue().replaceAll("\\s+", " ").trim().toLowerCase(Locale.ROOT);
-                                if (rCol < 0 && REG_NUMBER_ALIASES.contains(norm)) {
-                                    rCol = e.getKey();
-                                } else if (nCol < 0 && NAME_ALIASES.contains(norm)) {
-                                    nCol = e.getKey();
-                                } else if (uCol < 0 && (GENERIC_USERNAME_ALIASES.contains(norm) || norm.contains(platformLower))) {
-                                    uCol = e.getKey();
+                                if (!norm.isEmpty()) {
+                                    foundHeaders.putIfAbsent(norm, e.getKey());
                                 }
                             }
-                            if (rCol >= 0 && nCol >= 0 && uCol >= 0) {
+                            Integer rCol = findColumnIndex(foundHeaders, REG_NUMBER_ALIASES);
+                            Integer nCol = findColumnIndex(foundHeaders, NAME_ALIASES);
+                            Integer uCol = findColumnIndex(foundHeaders, buildUsernameAliases(platform, true));
+                            if (rCol != null && nCol != null && uCol != null) {
                                 headerRow0 = curRow0;
                                 regIdx = rCol;
                                 nameIdx = nCol;

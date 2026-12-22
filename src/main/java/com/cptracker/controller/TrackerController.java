@@ -20,7 +20,10 @@ import com.cptracker.service.ExcelWriterService;
 import com.cptracker.service.JobStorageService;
 import com.cptracker.service.PlatformQueueService;
 import com.cptracker.service.RankingService;
+import com.cptracker.service.StreamingXlsxPatcher;
 import com.cptracker.service.UploadRateLimiter;
+import com.fasterxml.jackson.core.type.TypeReference;
+import com.fasterxml.jackson.databind.ObjectMapper;
 import com.cptracker.service.client.CodeChefClient;
 import com.cptracker.service.client.CodeforcesClient;
 import com.cptracker.service.client.LeetCodeClient;
@@ -47,8 +50,13 @@ import org.springframework.web.multipart.MultipartFile;
 
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
+import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
 import java.nio.file.Path;
+import org.springframework.core.io.InputStreamResource;
+import org.springframework.core.io.Resource;
+import org.springframework.web.servlet.mvc.method.annotation.StreamingResponseBody;
 import java.time.LocalDate;
 import java.time.format.DateTimeParseException;
 import java.util.ArrayList;
@@ -71,16 +79,19 @@ public class TrackerController {
     private static final String EXPIRED_JOB_MESSAGE =
             "This run expired or the server restarted. Please upload and fetch again.";
     private static final String SERVER_BUSY_MESSAGE =
-            "The server is busy preparing another Excel file. Please wait a few seconds and try again.";
+            "Server busy, try again.";
     private static final MediaType XLSX_MEDIA_TYPE = MediaType.parseMediaType(
             "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
     );
 
-    // Limit concurrent Apache POI workbook reads/writes to protect 512 MB containers from OOM.
-    private final Semaphore downloadSemaphore = new Semaphore(2, true);
+    // Allow only ONE Apache POI workbook read/write at a time to protect 512 MB containers from OOM.
+    private final Semaphore downloadSemaphore = new Semaphore(1, true);
+    // Minimum available JVM heap headroom required before falling back to XSSFWorkbook write.
+    private static final long MIN_POI_FALLBACK_FREE_HEAP_MB = 180L;
 
     private final ExcelParserService excelParserService;
     private final ExcelWriterService excelWriterService;
+    private final StreamingXlsxPatcher streamingXlsxPatcher;
     private final JobStorageService jobStorageService;
     private final UploadRateLimiter uploadRateLimiter;
     private final CodeforcesClient codeforcesClient;
@@ -89,10 +100,12 @@ public class TrackerController {
     private final PlatformQueueService platformQueueService;
     private final RankingService rankingService;
     private final TrackerProperties properties;
+    private final ObjectMapper objectMapper;
 
     public TrackerController(
             ExcelParserService excelParserService,
             ExcelWriterService excelWriterService,
+            StreamingXlsxPatcher streamingXlsxPatcher,
             JobStorageService jobStorageService,
             UploadRateLimiter uploadRateLimiter,
             CodeforcesClient codeforcesClient,
@@ -100,10 +113,12 @@ public class TrackerController {
             CodeChefClient codeChefClient,
             PlatformQueueService platformQueueService,
             RankingService rankingService,
-            TrackerProperties properties
+            TrackerProperties properties,
+            ObjectMapper objectMapper
     ) {
         this.excelParserService = excelParserService;
         this.excelWriterService = excelWriterService;
+        this.streamingXlsxPatcher = streamingXlsxPatcher;
         this.jobStorageService = jobStorageService;
         this.uploadRateLimiter = uploadRateLimiter;
         this.codeforcesClient = codeforcesClient;
@@ -112,6 +127,7 @@ public class TrackerController {
         this.platformQueueService = platformQueueService;
         this.rankingService = rankingService;
         this.properties = properties;
+        this.objectMapper = objectMapper;
     }
 
     /**
@@ -667,7 +683,8 @@ public class TrackerController {
     }
 
     /**
-     * Writes completed results for multiple platforms into one workbook and keeps the job alive for repeatable downloads.
+     * Writes completed results for multiple platforms into one workbook (single pass, temp file)
+     * and streams the response after the workbook is closed and released from heap.
      */
     @GetMapping("/jobs/{jobId}/download-all")
     public ResponseEntity<?> downloadAllPlatformsExcel(
@@ -690,21 +707,8 @@ public class TrackerController {
 
         try {
             String action = "overwrite".equalsIgnoreCase(duplicateAction) ? "overwrite" : "skip";
-            ExcelWriterService.WriteOutcome outcome =
-                    excelWriterService.writeMultipleTasksWithReport(inputFile, pairs, action);
-            jobStorageService.touchJob(jobId);
-
             String downloadName = buildUpdatedFilename(filename, "_updated.xlsx");
-            ResponseEntity.BodyBuilder builder = ResponseEntity.ok()
-                    .header(HttpHeaders.CONTENT_DISPOSITION, safeContentDisposition(downloadName))
-                    .header("X-Job-Deleted", "false")
-                    .header(HttpHeaders.CACHE_CONTROL, "no-store")
-                    .contentType(XLSX_MEDIA_TYPE);
-            if (!outcome.skippedContests().isEmpty()) {
-                builder.header("X-Skipped-Contests", String.join(" | ", outcome.skippedContests()));
-                builder.header("X-Skipped-Count", String.valueOf(outcome.skippedContests().size()));
-            }
-            return builder.body(outcome.bytes());
+            return writeAndStreamWorkbook(inputFile, pairs, action, downloadName, jobId);
         } catch (OutOfMemoryError ex) {
             log.error("OutOfMemoryError while building multi-platform workbook", ex);
             return apiError(HttpStatus.SERVICE_UNAVAILABLE, "SERVER_BUSY", SERVER_BUSY_MESSAGE);
@@ -718,7 +722,8 @@ public class TrackerController {
     }
 
     /**
-     * Writes completed results to the first empty column(s) and keeps the job alive for repeatable downloads.
+     * Writes completed results to the first empty column(s) (single pass, temp file)
+     * and streams the response after the workbook is closed and released from heap.
      */
     @GetMapping("/jobs/{jobId}/download/{taskId}")
     public ResponseEntity<?> downloadUpdatedExcel(
@@ -742,21 +747,14 @@ public class TrackerController {
                     ? task.platform()
                     : "Codeforces";
             String action = "overwrite".equalsIgnoreCase(duplicateAction) ? "overwrite" : "skip";
-            ExcelWriterService.WriteOutcome outcome =
-                    excelWriterService.writeResultsWithReport(inputFile, targetPlatform, task, action);
-            jobStorageService.touchJob(jobId);
-
             String downloadName = buildUpdatedFilename(filename, "_" + targetPlatform.toLowerCase() + "_updated.xlsx");
-            ResponseEntity.BodyBuilder builder = ResponseEntity.ok()
-                    .header(HttpHeaders.CONTENT_DISPOSITION, safeContentDisposition(downloadName))
-                    .header("X-Job-Deleted", "false")
-                    .header(HttpHeaders.CACHE_CONTROL, "no-store")
-                    .contentType(XLSX_MEDIA_TYPE);
-            if (!outcome.skippedContests().isEmpty()) {
-                builder.header("X-Skipped-Contests", String.join(" | ", outcome.skippedContests()));
-                builder.header("X-Skipped-Count", String.valueOf(outcome.skippedContests().size()));
-            }
-            return builder.body(outcome.bytes());
+            return writeAndStreamWorkbook(
+                    inputFile,
+                    List.of(new ExcelWriterService.PlatformTaskPair(targetPlatform, task)),
+                    action,
+                    downloadName,
+                    jobId
+            );
         } catch (OutOfMemoryError ex) {
             log.error("OutOfMemoryError while building platform workbook", ex);
             return apiError(HttpStatus.SERVICE_UNAVAILABLE, "SERVER_BUSY", SERVER_BUSY_MESSAGE);
@@ -767,6 +765,200 @@ public class TrackerController {
         } finally {
             downloadSemaphore.release();
         }
+    }
+
+    /**
+     * Stateless download: accepts the uploaded .xlsx file, the fetched results JSON, and
+     * onDuplicate=ask|skip|overwrite in a single POST multipart request.
+     * Writes via StreamingXlsxPatcher (default) with Semaphore(1), checks duplicate headers
+     * inline when onDuplicate=ask (returning 409 JSON), streams the .xlsx, and deletes all
+     * temp files immediately afterwards (including on error).
+     */
+    @PostMapping(value = "/download/stateless", consumes = MediaType.MULTIPART_FORM_DATA_VALUE)
+    public ResponseEntity<?> downloadStatelessExcel(
+            @RequestParam(value = "file", required = false) MultipartFile file,
+            @RequestParam("tasksJson") String tasksJson,
+            @RequestParam(value = "onDuplicate", defaultValue = "ask") String onDuplicate,
+            @RequestParam(value = "filename", required = false) String filename
+    ) {
+        if (file == null || file.isEmpty()) {
+            return apiError(HttpStatus.BAD_REQUEST, "MISSING_FILE", "Please re-upload your .xlsx file to download.");
+        }
+        if (file.getSize() > properties.getMaxFileSizeBytes()) {
+            long maxMb = properties.getMaxFileSizeBytes() / (1024L * 1024L);
+            return apiError(HttpStatus.PAYLOAD_TOO_LARGE, "FILE_TOO_LARGE",
+                    "File is too large. Maximum allowed size is " + maxMb + " MB.");
+        }
+        String originalName = file.getOriginalFilename() != null
+                ? Path.of(file.getOriginalFilename()).getFileName().toString()
+                : "";
+        if (!originalName.toLowerCase().endsWith(".xlsx")) {
+            return apiError(HttpStatus.BAD_REQUEST, "INVALID_FILE", "Only strict OOXML .xlsx files are supported.");
+        }
+
+        List<ExcelWriterService.PlatformTaskPair> pairs;
+        try {
+            pairs = objectMapper.readValue(tasksJson, new TypeReference<>() {
+            });
+        } catch (Exception ex) {
+            return apiError(HttpStatus.BAD_REQUEST, "INVALID_RESULTS", "Could not read fetched results payload.");
+        }
+        if (pairs == null || pairs.isEmpty()) {
+            return apiError(HttpStatus.BAD_REQUEST, "EMPTY_RESULTS", "No completed results to write.");
+        }
+
+        if (!downloadSemaphore.tryAcquire()) {
+            return apiError(HttpStatus.SERVICE_UNAVAILABLE, "SERVER_BUSY", SERVER_BUSY_MESSAGE);
+        }
+
+        Path inputTemp = null;
+        try {
+            inputTemp = Files.createTempFile("cptracker-stateless-in-", ".xlsx");
+            file.transferTo(inputTemp);
+            excelParserService.validateXlsxFile(originalName, inputTemp);
+
+            String mode = onDuplicate != null ? onDuplicate.trim().toLowerCase() : "ask";
+            if ("ask".equals(mode)) {
+                boolean hasContest = pairs.stream().anyMatch(p -> p.task() != null && "CONTEST".equalsIgnoreCase(p.task().featureType()));
+                if (hasContest) {
+                    List<ExcelWriterService.DuplicateHeaderInfo> duplicates =
+                            excelWriterService.findDuplicateContestsAcrossTasks(inputTemp, pairs);
+                    if (!duplicates.isEmpty()) {
+                        Map<String, Object> conflict = new LinkedHashMap<>();
+                        conflict.put("status", HttpStatus.CONFLICT.value());
+                        conflict.put("code", "DUPLICATE_HEADERS");
+                        conflict.put("error", "Duplicate contest header(s) already exist in your Excel file.");
+                        conflict.put("message", "Duplicate contest header(s) already exist in your Excel file.");
+                        conflict.put("duplicates", duplicates);
+                        return ResponseEntity.status(HttpStatus.CONFLICT).body(conflict);
+                    }
+                }
+            }
+
+            String action = "overwrite".equals(mode) ? "overwrite" : "skip";
+            String suffix = pairs.size() == 1
+                    ? "_" + pairs.get(0).platform().toLowerCase() + "_updated.xlsx"
+                    : "_updated.xlsx";
+            String downloadName = buildUpdatedFilename(filename != null ? filename : originalName, suffix);
+            return writeAndStreamWorkbook(inputTemp, pairs, action, downloadName, null);
+        } catch (ExcelValidationException ex) {
+            return apiError(HttpStatus.BAD_REQUEST, "VALIDATION_ERROR", ex.getMessage());
+        } catch (OutOfMemoryError ex) {
+            log.error("OutOfMemoryError during stateless download", ex);
+            return apiError(HttpStatus.SERVICE_UNAVAILABLE, "SERVER_BUSY", SERVER_BUSY_MESSAGE);
+        } catch (IOException ex) {
+            log.error("IOException during stateless download: {}", ex.getMessage(), ex);
+            return apiError(HttpStatus.INTERNAL_SERVER_ERROR, "WORKBOOK_WRITE_ERROR",
+                    "Could not prepare the Excel file right now. Please try again.");
+        } finally {
+            deleteQuietly(inputTemp);
+            downloadSemaphore.release();
+        }
+    }
+
+    private ResponseEntity<?> writeAndStreamWorkbook(
+            Path inputFile,
+            List<ExcelWriterService.PlatformTaskPair> pairs,
+            String action,
+            String downloadName,
+            String jobId
+    ) throws IOException {
+        boolean usePoiDirectly = "poi".equalsIgnoreCase(properties.getExcelWriter());
+        if (!usePoiDirectly) {
+            Path outputFile = Files.createTempFile("cptracker-stream-", ".xlsx");
+            try {
+                StreamingXlsxPatcher.PatchReport report =
+                        streamingXlsxPatcher.patchToFile(inputFile, outputFile, pairs, action);
+                if (jobId != null) {
+                    jobStorageService.touchJob(jobId);
+                }
+                log.info("Excel written via streaming patcher: sheets={}, size={} KB, skipped={}, fullCalc={}",
+                        report.patchedSheets(), report.contentLength() / 1024L,
+                        report.skippedContests().size(), report.workbookFullCalcSet());
+                ExcelWriterService.FileWriteOutcome outcome = new ExcelWriterService.FileWriteOutcome(
+                        report.outputFile(), report.contentLength(), report.skippedContests()
+                );
+                return buildStreamingXlsxResponse(downloadName, outcome);
+            } catch (StreamingXlsxPatcher.UnsupportedSheetException ex) {
+                deleteQuietly(outputFile);
+                long availableHeapMb = availableHeapMb();
+                boolean jobRunning = platformQueueService.hasRunningTask();
+                log.warn("Streaming patcher declined sheet ({}); fallback check: availableHeap={} MB, jobRunning={}",
+                        ex.getMessage(), availableHeapMb, jobRunning);
+                if (availableHeapMb < MIN_POI_FALLBACK_FREE_HEAP_MB || jobRunning) {
+                    return apiError(HttpStatus.UNPROCESSABLE_ENTITY, "CANNOT_WRITE_SAFELY",
+                            "Cannot write this sheet safely right now (" + ex.getMessage()
+                                    + "). Please try again when no fetch is running.");
+                }
+            } catch (IOException ex) {
+                deleteQuietly(outputFile);
+                throw ex;
+            }
+        }
+
+        ExcelWriterService.FileWriteOutcome outcome =
+                excelWriterService.writeMultipleTasksToFile(inputFile, pairs, action);
+        if (jobId != null) {
+            jobStorageService.touchJob(jobId);
+        }
+        return buildStreamingXlsxResponse(downloadName, outcome);
+    }
+
+    private static long availableHeapMb() {
+        Runtime rt = Runtime.getRuntime();
+        long used = rt.totalMemory() - rt.freeMemory();
+        return Math.max(0L, (rt.maxMemory() - used) / (1024L * 1024L));
+    }
+
+    private void deleteQuietly(Path path) {
+        if (path == null) {
+            return;
+        }
+        try {
+            Files.deleteIfExists(path);
+        } catch (IOException ignored) {
+            log.debug("Could not delete temp file");
+        }
+    }
+
+    private ResponseEntity<Resource> buildStreamingXlsxResponse(
+            String downloadName,
+            ExcelWriterService.FileWriteOutcome outcome
+    ) throws IOException {
+        Path tempFile = outcome.tempFile();
+        InputStream deletingStream = new java.io.FilterInputStream(Files.newInputStream(tempFile)) {
+            @Override
+            public void close() throws IOException {
+                try {
+                    super.close();
+                } finally {
+                    deleteQuietly(tempFile);
+                }
+            }
+        };
+        Resource resource = new InputStreamResource(deletingStream) {
+            @Override
+            public long contentLength() {
+                return outcome.contentLength();
+            }
+
+            @Override
+            public String getFilename() {
+                return downloadName;
+            }
+        };
+
+        ResponseEntity.BodyBuilder builder = ResponseEntity.ok()
+                .header(HttpHeaders.CONTENT_DISPOSITION, safeContentDisposition(downloadName))
+                .header("X-Job-Deleted", "false")
+                .header(HttpHeaders.CACHE_CONTROL, "no-store")
+                .contentLength(outcome.contentLength())
+                .contentType(XLSX_MEDIA_TYPE);
+        if (!outcome.skippedContests().isEmpty()) {
+            builder.header("X-Skipped-Contests", String.join(" | ", outcome.skippedContests()));
+            builder.header("X-Skipped-Count", String.valueOf(outcome.skippedContests().size()));
+        }
+        return builder.body(resource);
     }
 
     private List<ExcelWriterService.PlatformTaskPair> resolveCompletedTaskPairs(String jobId, List<String> taskIds) {

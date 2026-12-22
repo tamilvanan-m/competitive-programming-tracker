@@ -121,7 +121,7 @@ public class ExcelParserService {
         }
     }
 
-    private void validateXlsxFile(String originalFilename, Path filePath) {
+    public void validateXlsxFile(String originalFilename, Path filePath) {
         if (originalFilename == null || !originalFilename.toLowerCase(Locale.ROOT).endsWith(".xlsx")) {
             throw new ExcelValidationException("Only .xlsx Excel files are allowed.");
         }

@@ -296,13 +296,14 @@ export function AnimatedUploadZone({
                 >
                   {statusPill.label}
                 </span>
-                {selectedFile && (
+                {displayName && (
                   <button
                     type="button"
                     data-zone-action="remove"
                     aria-label="Remove selected file"
                     onClick={(e) => {
                       e.stopPropagation();
+                      if (inputRef.current) inputRef.current.value = "";
                       onClearFile();
                     }}
                     className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-md text-ink-subtle transition-colors hover:bg-surface-container hover:text-ink focus-visible:outline focus-visible:outline-2 focus-visible:outline-primary"
@@ -467,13 +468,14 @@ export function AnimatedUploadZone({
                 <span className="inline-flex shrink-0 items-center rounded-full bg-success-container px-2 py-0.5 text-[11px] font-semibold text-on-success-container">
                   Parsed
                 </span>
-                {selectedFile && (
+                {displayName && (
                   <button
                     type="button"
                     data-zone-action="remove"
                     aria-label="Remove selected file"
                     onClick={(e) => {
                       e.stopPropagation();
+                      if (inputRef.current) inputRef.current.value = "";
                       onClearFile();
                     }}
                     className="inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-md text-ink-subtle transition-colors hover:bg-surface-container hover:text-ink focus-visible:outline focus-visible:outline-2 focus-visible:outline-primary"

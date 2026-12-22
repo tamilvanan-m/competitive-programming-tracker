@@ -241,7 +241,7 @@ export async function fetchJson(url) {
           await waitMs(1500);
           continue;
         }
-        throw new Error(buildHttpErrorMessage(res.status, data, "Failed to fetch progress."));
+        throw makeApiError(res.status, data, "Failed to fetch progress.");
       }
       return data;
     } catch (err) {
@@ -260,13 +260,20 @@ export async function checkDownloadDuplicates(jobId, taskId) {
   for (let attempt = 0; attempt <= retryDelaysMs.length; attempt++) {
     try {
       const res = await fetchWithTimeout(url, {}, 60_000);
-      const data = await res.json().catch(() => ({}));
+      const ct = (res.headers.get("Content-Type") || "").toLowerCase();
+      const data = ct.includes("text/html") ? {} : await res.json().catch(() => ({}));
       if (!res.ok) {
         if (isRetryableStatus(res.status) && attempt < retryDelaysMs.length) {
           await waitMs(retryDelaysMs[attempt]);
           continue;
         }
-        throw makeApiError(res.status, data, "Could not check existing Excel headers.");
+        const fallback = ct.includes("text/html") || res.status >= 500
+          ? "The server didn't respond. Try again in a minute."
+          : "Could not check existing Excel headers.";
+        throw makeApiError(res.status, data, fallback);
+      }
+      if (ct.includes("text/html")) {
+        throw makeApiError(502, {}, "The server didn't respond. Try again in a minute.");
       }
       return data.duplicates || [];
     } catch (err) {
@@ -287,13 +294,20 @@ export async function checkDownloadAllDuplicates(jobId, taskIds) {
   for (let attempt = 0; attempt <= retryDelaysMs.length; attempt++) {
     try {
       const res = await fetchWithTimeout(url, {}, 60_000);
-      const data = await res.json().catch(() => ({}));
+      const ct = (res.headers.get("Content-Type") || "").toLowerCase();
+      const data = ct.includes("text/html") ? {} : await res.json().catch(() => ({}));
       if (!res.ok) {
         if (isRetryableStatus(res.status) && attempt < retryDelaysMs.length) {
           await waitMs(retryDelaysMs[attempt]);
           continue;
         }
-        throw makeApiError(res.status, data, "Could not check existing Excel headers.");
+        const fallback = ct.includes("text/html") || res.status >= 500
+          ? "The server didn't respond. Try again in a minute."
+          : "Could not check existing Excel headers.";
+        throw makeApiError(res.status, data, fallback);
+      }
+      if (ct.includes("text/html")) {
+        throw makeApiError(502, {}, "The server didn't respond. Try again in a minute.");
       }
       return data.duplicates || [];
     } catch (err) {
@@ -324,21 +338,126 @@ function parseDownloadFilename(disposition, fallbackName) {
   return fallbackName;
 }
 
+/**
+ * Stateless download: POSTs the stored Excel file + results JSON + onDuplicate=ask|skip|overwrite
+ * to /api/download/stateless in one request. Returns { conflict: true, duplicates } on HTTP 409,
+ * or triggers a hidden Blob download without navigating away from the Results page.
+ */
+export async function statelessDownloadBlob(file, pairs, { onDuplicate = "ask", filename = "", fallbackName = "cp_tracker_updated.xlsx" } = {}) {
+  const NO_RESPONSE_MSG = "The server didn't respond. Try again in a minute.";
+  if (!file) {
+    throw makeApiError(400, {}, "Please re-upload your .xlsx file to download.");
+  }
+  const formData = new FormData();
+  formData.append("file", file, filename || file.name || "workbook.xlsx");
+  formData.append("tasksJson", JSON.stringify(pairs));
+  formData.append("onDuplicate", onDuplicate);
+  if (filename) formData.append("filename", filename);
+
+  const retryDelaysMs = [1500, 3000];
+  let lastError;
+  for (let attempt = 0; attempt <= retryDelaysMs.length; attempt++) {
+    try {
+      const res = await fetchWithTimeout("/api/download/stateless", { method: "POST", body: formData }, 60_000);
+      const contentType = (res.headers.get("Content-Type") || "").toLowerCase();
+      if (res.status === 409) {
+        const conflictData = await res.json().catch(() => ({}));
+        return {
+          conflict: true,
+          duplicates: Array.isArray(conflictData.duplicates) ? conflictData.duplicates : [],
+          message: conflictData.message || "Duplicate contest header(s) already exist in your Excel file.",
+        };
+      }
+      if (!res.ok) {
+        if (contentType.includes("text/html")) {
+          if (isRetryableStatus(res.status) && attempt < retryDelaysMs.length) {
+            await waitMs(retryDelaysMs[attempt]);
+            continue;
+          }
+          throw makeApiError(res.status, {}, NO_RESPONSE_MSG);
+        }
+        const errPayload = await res.json().catch(() => null);
+        if (isRetryableStatus(res.status) && attempt < retryDelaysMs.length) {
+          await waitMs(retryDelaysMs[attempt]);
+          continue;
+        }
+        if (!errPayload || (!errPayload.error && !errPayload.message)) {
+          throw makeApiError(res.status, {}, res.status >= 500 ? NO_RESPONSE_MSG : "Download failed. Please try again.");
+        }
+        throw makeApiError(res.status, errPayload, "Download failed. Please try again.");
+      }
+      if (contentType.includes("text/html")) {
+        throw makeApiError(502, {}, NO_RESPONSE_MSG);
+      }
+
+      const rawBlob = await res.blob();
+      const xlsxMime = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet";
+      const blob = rawBlob.type === xlsxMime ? rawBlob : new Blob([rawBlob], { type: xlsxMime });
+      const disposition = res.headers.get("Content-Disposition") || "";
+      const downloadName = parseDownloadFilename(disposition, fallbackName);
+      const skippedHeader = res.headers.get("X-Skipped-Contests") || "";
+      const skippedContests = skippedHeader
+        ? skippedHeader.split(" | ").map((s) => s.trim()).filter(Boolean)
+        : [];
+
+      const blobUrl = URL.createObjectURL(blob);
+      const link = document.createElement("a");
+      link.href = blobUrl;
+      link.download = downloadName;
+      link.style.display = "none";
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      setTimeout(() => URL.revokeObjectURL(blobUrl), 5000);
+      return { conflict: false, downloadName, skippedContests, jobDeleted: false };
+    } catch (err) {
+      lastError = err;
+      if ((err?.name === "TypeError" || err?.isNetworkError) && attempt < retryDelaysMs.length) {
+        await waitMs(retryDelaysMs[attempt]);
+        continue;
+      }
+      if (err?.name === "TypeError" || err?.isNetworkError) {
+        throw makeApiError(0, {}, NO_RESPONSE_MSG);
+      }
+      throw err;
+    }
+  }
+  throw lastError;
+}
+
 export async function downloadBlob(url, fallbackName) {
+  const NO_RESPONSE_MSG = "The server didn't respond. Try again in a minute.";
   const retryDelaysMs = [1500, 3000];
   let lastError;
   for (let attempt = 0; attempt <= retryDelaysMs.length; attempt++) {
     try {
       const res = await fetchWithTimeout(url, {}, 60_000);
+      const contentType = (res.headers.get("Content-Type") || "").toLowerCase();
       if (!res.ok) {
-        const errPayload = await res.json().catch(() => ({}));
+        if (contentType.includes("text/html")) {
+          if (isRetryableStatus(res.status) && attempt < retryDelaysMs.length) {
+            await waitMs(retryDelaysMs[attempt]);
+            continue;
+          }
+          throw makeApiError(res.status, {}, NO_RESPONSE_MSG);
+        }
+        const errPayload = await res.json().catch(() => null);
         if (isRetryableStatus(res.status) && attempt < retryDelaysMs.length) {
           await waitMs(retryDelaysMs[attempt]);
           continue;
         }
+        if (!errPayload || (!errPayload.error && !errPayload.message)) {
+          throw makeApiError(res.status, {}, res.status >= 500 ? NO_RESPONSE_MSG : "Download failed. Please try again.");
+        }
         throw makeApiError(res.status, errPayload, "Download failed. Please try again.");
       }
-      const blob = await res.blob();
+      if (contentType.includes("text/html")) {
+        throw makeApiError(502, {}, NO_RESPONSE_MSG);
+      }
+
+      const rawBlob = await res.blob();
+      const xlsxMime = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet";
+      const blob = rawBlob.type === xlsxMime ? rawBlob : new Blob([rawBlob], { type: xlsxMime });
       const disposition = res.headers.get("Content-Disposition") || "";
       const downloadName = parseDownloadFilename(disposition, fallbackName);
       const skippedHeader = res.headers.get("X-Skipped-Contests") || "";
@@ -352,7 +471,7 @@ export async function downloadBlob(url, fallbackName) {
       const link = document.createElement("a");
       link.href = blobUrl;
       link.download = downloadName;
-      link.rel = "noopener";
+      link.style.display = "none";
       document.body.appendChild(link);
       link.click();
       link.remove();
@@ -364,6 +483,9 @@ export async function downloadBlob(url, fallbackName) {
       if ((err?.name === "TypeError" || err?.isNetworkError) && attempt < retryDelaysMs.length) {
         await waitMs(retryDelaysMs[attempt]);
         continue;
+      }
+      if (err?.name === "TypeError" || err?.isNetworkError) {
+        throw makeApiError(0, {}, NO_RESPONSE_MSG);
       }
       throw err;
     }

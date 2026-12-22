@@ -48,6 +48,19 @@ public class PlatformQueueService {
     private final ExecutorService codechefExecutor = Executors.newSingleThreadExecutor();
     private final Map<String, TaskState> tasks = new ConcurrentHashMap<>();
 
+    /**
+     * Returns true when any platform fetch task is currently queued or running.
+     */
+    public boolean hasRunningTask() {
+        for (TaskState state : tasks.values()) {
+            String status = state.snapshot().status();
+            if ("QUEUED".equals(status) || "RUNNING".equals(status) || "RETRYING".equals(status)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     public PlatformQueueService(
             CodeforcesClient codeforcesClient,
             LeetCodeClient leetCodeClient,
@@ -297,10 +310,50 @@ public class PlatformQueueService {
 
     /**
      * Returns the current progress snapshot for a queued/running/completed task, or null if not found.
+     * Records poll time for closed-tab detection and terminal delivery time for post-completion cleanup.
      */
     public FetchTaskStatus getProgress(String taskId) {
         TaskState state = tasks.get(taskId);
-        return state != null ? state.snapshot() : null;
+        if (state == null) {
+            return null;
+        }
+        state.markPolled();
+        FetchTaskStatus snapshot = state.snapshot();
+        if (state.isTerminal()) {
+            state.markDeliveredIfNeeded();
+        }
+        return snapshot;
+    }
+
+    /**
+     * Sweeps every 60 seconds:
+     * - Cancels and removes active tasks with no browser poll for 10 minutes (closed tab).
+     * - Removes completed/failed tasks 5 minutes after results were delivered to the browser.
+     * - Removes any task older than 30 minutes regardless of state.
+     */
+    @Scheduled(fixedDelay = 60_000)
+    public void cleanupStaleTasks() {
+        Instant now = Instant.now();
+        Instant idleCutoff = now.minus(10, ChronoUnit.MINUTES);
+        Instant deliveredCutoff = now.minus(5, ChronoUnit.MINUTES);
+        Instant absoluteCutoff = now.minus(30, ChronoUnit.MINUTES);
+        tasks.entrySet().removeIf(entry -> {
+            TaskState state = entry.getValue();
+            if (!state.isTerminal() && state.lastPolledAt.isBefore(idleCutoff)) {
+                state.cancel();
+                jobStorageService.deleteJob(state.jobId);
+                return true;
+            }
+            if (state.isTerminal() && state.completedDeliveredAt != null
+                    && state.completedDeliveredAt.isBefore(deliveredCutoff)) {
+                return true;
+            }
+            if (state.updatedAt.isBefore(absoluteCutoff)) {
+                state.cancel();
+                return true;
+            }
+            return false;
+        });
     }
 
     /**
@@ -590,6 +643,18 @@ public class PlatformQueueService {
         private volatile Future<?> future = null;
         private CodeChefClient.RunSession codeChefSession = null;
         private Instant updatedAt = Instant.now();
+        private volatile Instant lastPolledAt = Instant.now();
+        private volatile Instant completedDeliveredAt = null;
+
+        private void markPolled() {
+            this.lastPolledAt = Instant.now();
+        }
+
+        private void markDeliveredIfNeeded() {
+            if (this.completedDeliveredAt == null) {
+                this.completedDeliveredAt = Instant.now();
+            }
+        }
 
         private void setFuture(Future<?> future) {
             this.future = future;

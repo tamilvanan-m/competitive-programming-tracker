@@ -11,12 +11,13 @@ import java.util.List;
 public class TrackerProperties {
 
     private String tempDir = "temp-jobs";
-    private long maxFileSizeBytes = 5L * 1024 * 1024;
+    private long maxFileSizeBytes = 2L * 1024 * 1024;
     private int maxRowsPerSheet = 200;
     private int maxTotalRows = 600;
     private int uploadRateLimit = 5;
     private int uploadRateWindowSeconds = 60;
-    private int jobTtlMinutes = 120;
+    private int jobTtlMinutes = 30;
+    private String excelWriter = "streaming";
     private String codeforcesApiBaseUrl = "https://codeforces.com/api";
     private long codeforcesRequestDelayMs = 2100;
     private int codeforcesContestCacheMinutes = 10;
@@ -88,6 +89,14 @@ public class TrackerProperties {
 
     public void setJobTtlMinutes(int jobTtlMinutes) {
         this.jobTtlMinutes = jobTtlMinutes;
+    }
+
+    public String getExcelWriter() {
+        return excelWriter;
+    }
+
+    public void setExcelWriter(String excelWriter) {
+        this.excelWriter = excelWriter;
     }
 
     public String getCodeforcesApiBaseUrl() {

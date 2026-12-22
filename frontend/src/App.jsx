@@ -1,13 +1,12 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { MotionConfig } from "framer-motion";
 import {
-  checkDownloadAllDuplicates,
-  checkDownloadDuplicates,
   deleteJob,
   downloadBlob,
   fetchJson,
   lookupContests,
   postJson,
+  statelessDownloadBlob,
   uploadWorkbook,
 } from "./api";
 import { HomeView } from "./components/HomeView";
@@ -28,6 +27,18 @@ import {
   getTodayIst,
   shiftDateStr,
 } from "./constants";
+import {
+  cleanupLegacyBrowserUserData,
+  clearSessionState,
+  fileToSessionPayload,
+  loadSessionState,
+  saveSessionState,
+  sessionPayloadToFile,
+} from "./sessionState";
+
+const EXPIRED_RELOAD_MESSAGE = "The server restarted or the run expired. Please upload again.";
+const STORAGE_QUOTA_MESSAGE =
+  "Browser session storage is full, so the latest data may not survive a page reload. Results are still kept in memory for this tab.";
 
 const THEME_KEY = "cp-tracker-theme";
 
@@ -76,6 +87,9 @@ export default function App() {
   const [preview, setPreview] = useState(null);
   const [activeJobId, setActiveJobId] = useState(null);
   const [downloadedTaskIds, setDownloadedTaskIds] = useState({});
+  const [sessionExpiredMessage, setSessionExpiredMessage] = useState("");
+  const [storageWarning, setStorageWarning] = useState("");
+  const [uploadedFilePayload, setUploadedFilePayload] = useState(null);
 
   // Contest state (independent date, search, and multi-selection per platform)
   const [contestDateByPlatform, setContestDateByPlatform] = useState(makeInitialDates);
@@ -138,6 +152,15 @@ export default function App() {
   const dateTimerRef = useRef(null);
   const rangeTimerRef = useRef(null);
   const rankingTimerRef = useRef(null);
+  const didRestoreSessionRef = useRef(false);
+  const runGenerationRef = useRef(0);
+  const restoredTaskIdsRef = useRef({
+    contestTaskIds: {},
+    dateTaskId: null,
+    rangeTaskId: null,
+    rankingTaskId: null,
+    rankingTabTaskIds: { rating: null, solved: null },
+  });
 
   useEffect(() => {
     selectedContestsRef.current = selectedContestsByPlatform;
@@ -157,6 +180,234 @@ export default function App() {
       // Ignore storage errors.
     }
   }, [theme]);
+
+  function handleSessionExpired() {
+    runGenerationRef.current += 1;
+    stopAllPolling();
+    clearSessionState();
+    resetAllTasks();
+    setPreview(null);
+    setActiveJobId(null);
+    setSelectedFile(null);
+    setUploadedFilePayload(null);
+    setStorageWarning("");
+    setSessionExpiredMessage(EXPIRED_RELOAD_MESSAGE);
+    setActiveStep("upload");
+  }
+
+  // Restore saved run state (including uploaded file & results) from sessionStorage on reload.
+  useEffect(() => {
+    if (didRestoreSessionRef.current) return;
+    didRestoreSessionRef.current = true;
+    cleanupLegacyBrowserUserData();
+    const saved = loadSessionState();
+    if (!saved) return;
+
+    if (Array.isArray(saved.selectedPlatforms)) setSelectedPlatforms(saved.selectedPlatforms);
+    if (saved.selectedFeature) setSelectedFeature(saved.selectedFeature);
+    if (saved.activeRunType) setActiveRunType(saved.activeRunType);
+    if (saved.resultsMode) setResultsMode(saved.resultsMode);
+    if (saved.contestDateByPlatform && typeof saved.contestDateByPlatform === "object") {
+      setContestDateByPlatform((prev) => ({ ...prev, ...saved.contestDateByPlatform }));
+    }
+    if (saved.selectedContestsByPlatform && typeof saved.selectedContestsByPlatform === "object") {
+      selectedContestsRef.current = saved.selectedContestsByPlatform;
+      setSelectedContestsByPlatform(saved.selectedContestsByPlatform);
+    }
+    if (saved.singleDate) setSingleDate(saved.singleDate);
+    if (saved.rangeStart) setRangeStart(saved.rangeStart);
+    if (saved.rangeEnd) setRangeEnd(saved.rangeEnd);
+    if (Array.isArray(saved.rankingPlatforms)) setRankingPlatforms(saved.rankingPlatforms);
+    if (saved.rankingMetric) setRankingMetric(saved.rankingMetric);
+    if (saved.rankingStartDate) setRankingStartDate(saved.rankingStartDate);
+    if (saved.rankingEndDate) setRankingEndDate(saved.rankingEndDate);
+    if (saved.activeRankingTab) setActiveRankingTab(saved.activeRankingTab);
+    if (saved.lastRunSigByMode && typeof saved.lastRunSigByMode === "object") {
+      setLastRunSigByMode((prev) => ({ ...prev, ...saved.lastRunSigByMode }));
+    }
+    if (saved.uploadedFile && typeof saved.uploadedFile === "object") {
+      setUploadedFilePayload(saved.uploadedFile);
+      const restoredFile = sessionPayloadToFile(saved.uploadedFile);
+      if (restoredFile) {
+        setSelectedFile(restoredFile);
+      }
+    }
+    if (saved.preview && typeof saved.preview === "object") {
+      setPreview(saved.preview);
+    }
+    if (saved.jobId) {
+      setActiveJobId(saved.jobId);
+    }
+    if (saved.activeStep) {
+      setActiveStep(saved.activeStep);
+    }
+
+    // Restore saved fetched results immediately so completed runs need zero server calls on reload.
+    const savedContestTasks =
+      saved.contestTasks && typeof saved.contestTasks === "object" ? saved.contestTasks : {};
+    if (Object.keys(savedContestTasks).length > 0) {
+      setContestTasks(savedContestTasks);
+    }
+    if (saved.dateTask && typeof saved.dateTask === "object") {
+      setDateTask(saved.dateTask);
+    }
+    if (saved.rangeTask && typeof saved.rangeTask === "object") {
+      setRangeTask(saved.rangeTask);
+    }
+    if (saved.rankingTask && typeof saved.rankingTask === "object") {
+      setRankingTask(saved.rankingTask);
+    }
+    if (saved.rankingTasksByTab && typeof saved.rankingTasksByTab === "object") {
+      setRankingTasksByTab((prev) => ({ ...prev, ...saved.rankingTasksByTab }));
+    }
+
+    // Remember restored task IDs so an early save render before polling responds never wipes them.
+    restoredTaskIdsRef.current = {
+      contestTaskIds:
+        saved.contestTaskIds && typeof saved.contestTaskIds === "object" ? { ...saved.contestTaskIds } : {},
+      dateTaskId: saved.dateTaskId || null,
+      rangeTaskId: saved.rangeTaskId || null,
+      rankingTaskId: saved.rankingTaskId || null,
+      rankingTabTaskIds: {
+        rating: saved.rankingTabTaskIds?.rating || null,
+        solved: saved.rankingTabTaskIds?.solved || null,
+      },
+    };
+
+    const isDone = (taskObj) => taskObj && (taskObj.status === "COMPLETED" || taskObj.status === "FAILED");
+
+    // Resume polling ONLY for tasks that have not finished yet.
+    if (saved.contestTaskIds && typeof saved.contestTaskIds === "object") {
+      Object.entries(saved.contestTaskIds).forEach(([platform, taskId]) => {
+        if (taskId && !isDone(savedContestTasks[platform])) {
+          setContestRunningByPlatform((prev) => ({ ...prev, [platform]: true }));
+          pollContestTask(platform, taskId);
+        }
+      });
+    }
+    if (saved.dateTaskId && !isDone(saved.dateTask)) {
+      setDateRunning(true);
+      pollSimpleTask(saved.dateTaskId, setDateTask, setDateRunning, setDateError, dateTimerRef);
+    }
+    if (saved.rangeTaskId && !isDone(saved.rangeTask)) {
+      setRangeRunning(true);
+      pollSimpleTask(saved.rangeTaskId, setRangeTask, setRangeRunning, setRangeError, rangeTimerRef);
+    }
+    const ratingTid = saved.rankingTabTaskIds?.rating;
+    const solvedTid = saved.rankingTabTaskIds?.solved;
+    if (ratingTid && !isDone(saved.rankingTasksByTab?.rating)) {
+      setRankingRunning(true);
+      pollRankingTask(ratingTid, "rating");
+    } else if (solvedTid && !isDone(saved.rankingTasksByTab?.solved)) {
+      setRankingRunning(true);
+      pollRankingTask(solvedTid, "solved");
+    } else if (saved.rankingTaskId && !isDone(saved.rankingTask)) {
+      setRankingRunning(true);
+      pollRankingTask(saved.rankingTaskId, null);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  // Persist file, selections, preview rows, and fetched results to sessionStorage as each student is fetched.
+  useEffect(() => {
+    if (!didRestoreSessionRef.current) return;
+    const hasSelections =
+      selectedPlatforms.length > 0 ||
+      Boolean(uploadedFilePayload) ||
+      Boolean(activeJobId) ||
+      Boolean(preview) ||
+      Object.values(selectedContestsByPlatform).some((arr) => Array.isArray(arr) && arr.length > 0);
+    if (!hasSelections && (activeStep === "home" || activeStep === "services")) {
+      return;
+    }
+
+    const savedIds = restoredTaskIdsRef.current;
+    const contestTaskIds = { ...(savedIds.contestTaskIds || {}) };
+    Object.entries(contestTasks).forEach(([p, t]) => {
+      if (t?.taskId) contestTaskIds[p] = t.taskId;
+    });
+    const resolvedDateTaskId = dateTask?.taskId || savedIds.dateTaskId || null;
+    const resolvedRangeTaskId = rangeTask?.taskId || savedIds.rangeTaskId || null;
+    const resolvedRankingTaskId = rankingTask?.taskId || savedIds.rankingTaskId || null;
+    const resolvedRatingTabId = rankingTasksByTab?.rating?.taskId || savedIds.rankingTabTaskIds?.rating || null;
+    const resolvedSolvedTabId = rankingTasksByTab?.solved?.taskId || savedIds.rankingTabTaskIds?.solved || null;
+
+    restoredTaskIdsRef.current = {
+      contestTaskIds,
+      dateTaskId: resolvedDateTaskId,
+      rangeTaskId: resolvedRangeTaskId,
+      rankingTaskId: resolvedRankingTaskId,
+      rankingTabTaskIds: {
+        rating: resolvedRatingTabId,
+        solved: resolvedSolvedTabId,
+      },
+    };
+
+    const result = saveSessionState({
+      jobId: activeJobId,
+      activeStep,
+      selectedFeature,
+      activeRunType,
+      resultsMode,
+      selectedPlatforms,
+      selectedContestsByPlatform,
+      contestDateByPlatform,
+      singleDate,
+      rangeStart,
+      rangeEnd,
+      rankingPlatforms,
+      rankingMetric,
+      rankingStartDate,
+      rankingEndDate,
+      activeRankingTab,
+      lastRunSigByMode,
+      uploadedFile: uploadedFilePayload,
+      preview,
+      contestTasks,
+      dateTask,
+      rangeTask,
+      rankingTask,
+      rankingTasksByTab,
+      contestTaskIds,
+      dateTaskId: resolvedDateTaskId,
+      rangeTaskId: resolvedRangeTaskId,
+      rankingTaskId: resolvedRankingTaskId,
+      rankingTabTaskIds: {
+        rating: resolvedRatingTabId,
+        solved: resolvedSolvedTabId,
+      },
+    });
+    if (result.quotaExceeded) {
+      setStorageWarning(STORAGE_QUOTA_MESSAGE);
+    } else if (result.ok) {
+      setStorageWarning("");
+    }
+  }, [
+    activeJobId,
+    activeStep,
+    selectedFeature,
+    activeRunType,
+    resultsMode,
+    selectedPlatforms,
+    selectedContestsByPlatform,
+    contestDateByPlatform,
+    singleDate,
+    rangeStart,
+    rangeEnd,
+    rankingPlatforms,
+    rankingMetric,
+    rankingStartDate,
+    rankingEndDate,
+    activeRankingTab,
+    lastRunSigByMode,
+    uploadedFilePayload,
+    preview,
+    contestTasks,
+    dateTask,
+    rangeTask,
+    rankingTask,
+    rankingTasksByTab,
+  ]);
 
   useEffect(() => {
     return () => stopAllPolling();
@@ -187,6 +438,13 @@ export default function App() {
 
   function resetAllTasks() {
     stopAllPolling();
+    restoredTaskIdsRef.current = {
+      contestTaskIds: {},
+      dateTaskId: null,
+      rangeTaskId: null,
+      rankingTaskId: null,
+      rankingTabTaskIds: { rating: null, solved: null },
+    };
     setDownloadedTaskIds({});
     setActiveRunType(null);
     setContestError("");
@@ -348,6 +606,11 @@ export default function App() {
       return;
     }
     setSelectedFile(file);
+    fileToSessionPayload(file).then((payload) => {
+      if (payload) {
+        setUploadedFilePayload(payload);
+      }
+    });
   }
 
   async function performUpload(file, platforms, isReparse = false, goToPreview = false) {
@@ -378,6 +641,7 @@ export default function App() {
       window.clearInterval(simTimer);
       simTimer = null;
       setUploadProgress(100);
+      setSessionExpiredMessage("");
       resetAllTasks();
       setPreview(data);
       setActiveJobId(data.jobId);
@@ -399,8 +663,11 @@ export default function App() {
       }
       setUploadProgress(0);
       if (!isReparse) {
+        runGenerationRef.current += 1;
         setPreview(null);
         setActiveJobId(null);
+        setSelectedFile(null);
+        setUploadedFilePayload(null);
       }
       setUploadError(err.message);
       return false;
@@ -424,13 +691,61 @@ export default function App() {
     performUpload(selectedFile, selectedPlatforms, true, false);
   }
 
-  async function handleClearSession() {
+  async function handleBackToSetup() {
+    const anyRunning =
+      Object.values(contestRunningByPlatform).some(Boolean) ||
+      dateRunning ||
+      rangeRunning ||
+      rankingRunning;
+    if (anyRunning) {
+      runGenerationRef.current += 1;
+      stopAllPolling();
+      const jobToDelete = activeJobId;
+      resetAllTasks();
+      setPreview(null);
+      setActiveJobId(null);
+      setSelectedFile(null);
+      setUploadedFilePayload(null);
+      if (jobToDelete) {
+        await deleteJob(jobToDelete);
+      }
+    }
+    setActiveStep("upload");
+  }
+
+  async function handleRemoveFile() {
+    runGenerationRef.current += 1;
     stopAllPolling();
+    const jobToDelete = activeJobId;
+    resetAllTasks();
+    setPreview(null);
+    setActiveJobId(null);
+    setSelectedFile(null);
+    setUploadedFilePayload(null);
+    setUploadError("");
+    setUploadProgress(0);
+    setUploading(false);
+    setReparsing(false);
+    setSessionExpiredMessage("");
+    setStorageWarning("");
+    // Keep selectedPlatforms and selectedFeature intact; remove only file & derived state.
+    if (jobToDelete) {
+      await deleteJob(jobToDelete);
+    }
+  }
+
+  async function handleClearSession() {
+    runGenerationRef.current += 1;
+    stopAllPolling();
+    clearSessionState();
+    setSessionExpiredMessage("");
+    setStorageWarning("");
     await deleteJob(activeJobId);
     resetAllTasks();
     setPreview(null);
     setActiveJobId(null);
     setSelectedFile(null);
+    setUploadedFilePayload(null);
     setContestDateByPlatform(makeInitialDates());
     setFoundContestsByPlatform({});
     setHasSearchedByPlatform({});
@@ -582,9 +897,12 @@ export default function App() {
 
   function pollContestTask(platform, taskId) {
     stopContestTimer(platform);
+    const gen = runGenerationRef.current;
     const tick = async () => {
+      if (runGenerationRef.current !== gen) return;
       try {
         const snapshot = await fetchJson(`/api/progress/${encodeURIComponent(taskId)}`);
+        if (runGenerationRef.current !== gen) return;
         setContestTasks((prev) => ({ ...prev, [platform]: snapshot }));
         if (snapshot.status === "COMPLETED") {
           setContestRunningByPlatform((prev) => ({ ...prev, [platform]: false }));
@@ -597,6 +915,11 @@ export default function App() {
         }
         contestTimersRef.current[platform] = setTimeout(tick, 650);
       } catch (err) {
+        if (runGenerationRef.current !== gen) return;
+        if (err?.status === 410 || err?.status === 404) {
+          handleSessionExpired();
+          return;
+        }
         setContestRunningByPlatform((prev) => ({ ...prev, [platform]: false }));
         setContestError(err.message);
       }
@@ -700,24 +1023,34 @@ export default function App() {
     });
   }
 
-  async function executeDownloadContestPlatform(platform, duplicateAction = "skip") {
+  async function executeDownloadContestPlatform(platform, duplicateAction = "ask") {
     const task = contestTasks[platform];
-    if (!activeJobId || !task?.taskId) {
-      setContestError("Upload session expired or already deleted.");
+    if (!selectedFile || !task) {
+      setContestError("Please re-upload your .xlsx file to download.");
       return;
     }
     setContestError("");
     setDownloadNotice("");
     setContestDownloadingByPlatform((prev) => ({ ...prev, [platform]: true }));
     try {
-      const url = `/api/jobs/${encodeURIComponent(activeJobId)}/download/${encodeURIComponent(task.taskId)}?duplicateAction=${encodeURIComponent(duplicateAction)}&filename=${encodeURIComponent(preview?.filename || "")}`;
-      const result = await downloadBlob(url, `cp_tracker_${platform.toLowerCase()}.xlsx`);
-      setDownloadedTaskIds((prev) => ({ ...prev, [task.taskId]: true }));
+      const result = await statelessDownloadBlob(
+        selectedFile,
+        [{ platform, task }],
+        {
+          onDuplicate: duplicateAction,
+          filename: preview?.filename || selectedFile.name,
+          fallbackName: `cp_tracker_${platform.toLowerCase()}.xlsx`,
+        }
+      );
+      if (result.conflict) {
+        setDuplicatePrompt({ target: platform, duplicates: result.duplicates });
+        return;
+      }
+      if (task.taskId) {
+        setDownloadedTaskIds((prev) => ({ ...prev, [task.taskId]: true }));
+      }
       if (result.skippedContests.length > 0) {
         setDownloadNotice(`Skipped existing column(s): ${result.skippedContests.join(", ")}`);
-      }
-      if (result.jobDeleted) {
-        handleTempDeleted();
       }
     } catch (err) {
       setContestError(err.message);
@@ -726,36 +1059,38 @@ export default function App() {
     }
   }
 
-  async function executeDownloadAllPlatforms(duplicateAction = "skip") {
-    if (!activeJobId) {
-      setContestError("Upload session expired or already deleted.");
+  async function executeDownloadAllPlatforms(duplicateAction = "ask") {
+    if (!selectedFile) {
+      setContestError("Please re-upload your .xlsx file to download.");
       return;
     }
-    const taskIds = activeParsedPlatforms
-      .map((p) => contestTasks[p])
-      .filter((t) => t?.status === "COMPLETED" && t?.taskId)
-      .map((t) => t.taskId);
-    if (taskIds.length === 0) return;
+    const pairs = activeParsedPlatforms
+      .map((p) => (contestTasks[p]?.status === "COMPLETED" ? { platform: p, task: contestTasks[p] } : null))
+      .filter(Boolean);
+    if (pairs.length === 0) return;
 
     setContestError("");
     setDownloadNotice("");
     setAllDownloading(true);
     try {
-      const qs = taskIds.map((id) => `taskIds=${encodeURIComponent(id)}`).join("&");
-      const url = `/api/jobs/${encodeURIComponent(activeJobId)}/download-all?${qs}&duplicateAction=${encodeURIComponent(duplicateAction)}&filename=${encodeURIComponent(preview?.filename || "")}`;
-      const result = await downloadBlob(url, "cp_tracker_updated.xlsx");
+      const result = await statelessDownloadBlob(selectedFile, pairs, {
+        onDuplicate: duplicateAction,
+        filename: preview?.filename || selectedFile.name,
+        fallbackName: "cp_tracker_updated.xlsx",
+      });
+      if (result.conflict) {
+        setDuplicatePrompt({ target: "ALL", duplicates: result.duplicates });
+        return;
+      }
       setDownloadedTaskIds((prev) => {
         const next = { ...prev };
-        taskIds.forEach((id) => {
-          next[id] = true;
+        pairs.forEach(({ task }) => {
+          if (task?.taskId) next[task.taskId] = true;
         });
         return next;
       });
       if (result.skippedContests.length > 0) {
         setDownloadNotice(`Skipped existing column(s): ${result.skippedContests.join(", ")}`);
-      }
-      if (result.jobDeleted) {
-        handleTempDeleted();
       }
     } catch (err) {
       setContestError(err.message);
@@ -765,56 +1100,13 @@ export default function App() {
   }
 
   async function handleDownloadContestPlatform(platform) {
-    const task = contestTasks[platform];
-    if (!activeJobId || !task?.taskId) {
-      setContestError("Upload session expired or already deleted.");
-      return;
-    }
-    setContestError("");
     setDuplicatePrompt(null);
-    setCheckingDuplicates(true);
-    try {
-      const duplicates = await checkDownloadDuplicates(activeJobId, task.taskId);
-      if (duplicates.length > 0) {
-        setDuplicatePrompt({ target: platform, duplicates });
-        return;
-      }
-    } catch (err) {
-      setContestError(err.message);
-      return;
-    } finally {
-      setCheckingDuplicates(false);
-    }
-    await executeDownloadContestPlatform(platform, "skip");
+    await executeDownloadContestPlatform(platform, "ask");
   }
 
   async function handleDownloadAllContestPlatforms() {
-    if (!activeJobId) {
-      setContestError("Upload session expired or already deleted.");
-      return;
-    }
-    const taskIds = activeParsedPlatforms
-      .map((p) => contestTasks[p])
-      .filter((t) => t?.status === "COMPLETED" && t?.taskId)
-      .map((t) => t.taskId);
-    if (taskIds.length === 0) return;
-
-    setContestError("");
     setDuplicatePrompt(null);
-    setCheckingDuplicates(true);
-    try {
-      const duplicates = await checkDownloadAllDuplicates(activeJobId, taskIds);
-      if (duplicates.length > 0) {
-        setDuplicatePrompt({ target: "ALL", duplicates });
-        return;
-      }
-    } catch (err) {
-      setContestError(err.message);
-      return;
-    } finally {
-      setCheckingDuplicates(false);
-    }
-    await executeDownloadAllPlatforms("skip");
+    await executeDownloadAllPlatforms("ask");
   }
 
   async function handleConfirmDuplicateDownload(duplicateAction) {
@@ -831,9 +1123,12 @@ export default function App() {
   // ---- Simple Codeforces Date / Range Polling ----
   function pollSimpleTask(taskId, setTask, setRunning, setErr, timerRef) {
     if (timerRef.current) clearTimeout(timerRef.current);
+    const gen = runGenerationRef.current;
     const tick = async () => {
+      if (runGenerationRef.current !== gen) return;
       try {
         const snapshot = await fetchJson(`/api/progress/${encodeURIComponent(taskId)}`);
+        if (runGenerationRef.current !== gen) return;
         setTask(snapshot);
         if (snapshot.status === "COMPLETED") {
           setRunning(false);
@@ -846,6 +1141,11 @@ export default function App() {
         }
         timerRef.current = setTimeout(tick, 650);
       } catch (err) {
+        if (runGenerationRef.current !== gen) return;
+        if (err?.status === 410 || err?.status === 404) {
+          handleSessionExpired();
+          return;
+        }
         setRunning(false);
         setErr(err.message);
       }
@@ -907,17 +1207,25 @@ export default function App() {
   }
 
   async function handleDownloadDate() {
-    if (!activeJobId || !dateTask?.taskId) {
-      setDateError("Upload session expired or already deleted.");
+    if (!selectedFile || !dateTask) {
+      setDateError("Please re-upload your .xlsx file to download.");
       return;
     }
     setDateError("");
     setDateDownloading(true);
     try {
-      const url = `/api/jobs/${encodeURIComponent(activeJobId)}/download/${encodeURIComponent(dateTask.taskId)}?filename=${encodeURIComponent(preview?.filename || "")}`;
-      await downloadBlob(url, "cp_tracker_date.xlsx");
-      setDownloadedTaskIds((prev) => ({ ...prev, [dateTask.taskId]: true }));
-      handleTempDeleted();
+      const result = await statelessDownloadBlob(
+        selectedFile,
+        [{ platform: dateTask.platform || "Codeforces", task: dateTask }],
+        {
+          onDuplicate: "skip",
+          filename: preview?.filename || selectedFile.name,
+          fallbackName: "cp_tracker_date.xlsx",
+        }
+      );
+      if (!result.conflict && dateTask.taskId) {
+        setDownloadedTaskIds((prev) => ({ ...prev, [dateTask.taskId]: true }));
+      }
     } catch (err) {
       setDateError(err.message);
     } finally {
@@ -959,17 +1267,25 @@ export default function App() {
   }
 
   async function handleDownloadRange() {
-    if (!activeJobId || !rangeTask?.taskId) {
-      setRangeError("Upload session expired or already deleted.");
+    if (!selectedFile || !rangeTask) {
+      setRangeError("Please re-upload your .xlsx file to download.");
       return;
     }
     setRangeError("");
     setRangeDownloading(true);
     try {
-      const url = `/api/jobs/${encodeURIComponent(activeJobId)}/download/${encodeURIComponent(rangeTask.taskId)}?filename=${encodeURIComponent(preview?.filename || "")}`;
-      await downloadBlob(url, "cp_tracker_range.xlsx");
-      setDownloadedTaskIds((prev) => ({ ...prev, [rangeTask.taskId]: true }));
-      handleTempDeleted();
+      const result = await statelessDownloadBlob(
+        selectedFile,
+        [{ platform: rangeTask.platform || "Codeforces", task: rangeTask }],
+        {
+          onDuplicate: "skip",
+          filename: preview?.filename || selectedFile.name,
+          fallbackName: "cp_tracker_range.xlsx",
+        }
+      );
+      if (!result.conflict && rangeTask.taskId) {
+        setDownloadedTaskIds((prev) => ({ ...prev, [rangeTask.taskId]: true }));
+      }
     } catch (err) {
       setRangeError(err.message);
     } finally {
@@ -984,9 +1300,12 @@ export default function App() {
 
   function pollRankingTask(taskId, tabKey) {
     if (rankingTimerRef.current) clearTimeout(rankingTimerRef.current);
+    const gen = runGenerationRef.current;
     const tick = async () => {
+      if (runGenerationRef.current !== gen) return;
       try {
         const snapshot = await fetchJson(`/api/ranking/progress/${encodeURIComponent(taskId)}`);
+        if (runGenerationRef.current !== gen) return;
         const resolvedTab = tabKey || metricToRankingTab(snapshot.metric);
         setRankingTask(snapshot);
         setRankingTasksByTab((prev) => ({ ...prev, [resolvedTab]: snapshot }));
@@ -1001,6 +1320,11 @@ export default function App() {
         }
         rankingTimerRef.current = setTimeout(tick, 650);
       } catch (err) {
+        if (runGenerationRef.current !== gen) return;
+        if (err?.status === 410 || err?.status === 404) {
+          handleSessionExpired();
+          return;
+        }
         setRankingRunning(false);
         setRankingError(err.message);
       }
@@ -1245,6 +1569,39 @@ export default function App() {
               : "mx-auto w-full max-w-7xl flex-1 px-4 py-6 md:px-6 md:py-7"
           }
         >
+          {sessionExpiredMessage ? (
+            <div
+              role="alert"
+              className="mb-4 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-amber-300 bg-amber-50 px-4 py-3 text-sm text-amber-950 dark:border-amber-700/60 dark:bg-amber-950/40 dark:text-amber-100"
+            >
+              <span>{sessionExpiredMessage}</span>
+              <button
+                type="button"
+                onClick={() => {
+                  setSessionExpiredMessage("");
+                  setActiveStep("upload");
+                }}
+                className="rounded-lg bg-amber-900 px-3 py-1.5 text-xs font-medium text-white hover:bg-amber-800 dark:bg-amber-500 dark:text-amber-950 dark:hover:bg-amber-400"
+              >
+                Upload again
+              </button>
+            </div>
+          ) : null}
+          {storageWarning ? (
+            <div
+              role="status"
+              className="mb-4 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-amber-300 bg-amber-50 px-4 py-3 text-sm text-amber-950 dark:border-amber-700/60 dark:bg-amber-950/40 dark:text-amber-100"
+            >
+              <span>{storageWarning}</span>
+              <button
+                type="button"
+                onClick={() => setStorageWarning("")}
+                className="rounded-lg border border-amber-400 px-2.5 py-1 text-xs font-medium hover:bg-amber-100 dark:hover:bg-amber-900/40"
+              >
+                Dismiss
+              </button>
+            </div>
+          ) : null}
           {activeStep === "home" ? <HomeView onNavigate={handleNavigate} /> : null}
           {activeStep === "services" ? <ServicesView onNavigate={handleNavigate} /> : null}
           {activeStep === "upload" ? (
@@ -1255,11 +1612,7 @@ export default function App() {
               onSelectFeature={setSelectedFeature}
               selectedFile={selectedFile}
               onSelectFile={handleSelectFile}
-              onClearFile={() => {
-                setSelectedFile(null);
-                setUploadError("");
-                setUploadProgress(0);
-              }}
+              onClearFile={handleRemoveFile}
               uploading={uploading}
               uploadProgress={uploadProgress}
               reparsing={reparsing}
@@ -1338,7 +1691,7 @@ export default function App() {
               onRetryDate={handleRetryDate}
               onRetryRange={handleRetryRange}
               onRetryRanking={() => handleRetryRanking(null, false)}
-              onBackToSetup={() => setActiveStep("upload")}
+              onBackToSetup={handleBackToSetup}
               onGoToResults={() => {
                 setResultsMode(selectedFeature);
                 setActiveStep("results");

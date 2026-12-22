@@ -1,0 +1,1379 @@
+package com.cptracker.service;
+
+import com.cptracker.model.ContestSelection;
+import com.cptracker.model.ContestStudentResult;
+import com.cptracker.model.FetchTaskStatus;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+import org.springframework.stereotype.Service;
+
+import javax.xml.stream.XMLInputFactory;
+import javax.xml.stream.XMLOutputFactory;
+import javax.xml.stream.XMLStreamConstants;
+import javax.xml.stream.XMLStreamException;
+import javax.xml.stream.XMLStreamReader;
+import javax.xml.stream.XMLStreamWriter;
+import java.io.BufferedInputStream;
+import java.io.BufferedOutputStream;
+import java.io.IOException;
+import java.io.InputStream;
+import java.io.OutputStream;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.time.LocalDate;
+import java.time.format.DateTimeFormatter;
+import java.time.format.DateTimeParseException;
+import java.util.ArrayList;
+import java.util.Comparator;
+import java.util.Enumeration;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+import java.util.Set;
+import java.util.TreeMap;
+import java.util.zip.ZipEntry;
+import java.util.zip.ZipFile;
+import java.util.zip.ZipOutputStream;
+
+/**
+ * Low-memory streaming StAX patcher for .xlsx workbooks.
+ * <p>
+ * Copies every ZIP entry unchanged (streaming) except the target worksheet XML(s)
+ * and, only when formulas exist, setting fullCalcOnLoad="1" on xl/workbook.xml.
+ * Never loads XSSFWorkbook, never mutates sharedStrings.xml or styles.xml,
+ * writes new cells as inline strings and numbers, and reuses existing style indexes.
+ */
+@Service
+public class StreamingXlsxPatcher {
+
+    private static final Logger log = LoggerFactory.getLogger(StreamingXlsxPatcher.class);
+
+    private static final String MAIN_NS = "http://schemas.openxmlformats.org/spreadsheetml/2006/main";
+    private static final String REL_NS = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+    private static final int MAX_SHARED_STRINGS_BYTES = 10 * 1024 * 1024;
+    private static final int MAX_HEADER_SCAN_ROWS = 10;
+    private static final int MAX_HEADER_LENGTH = 60;
+    private static final double RESULT_COL_WIDTH = 17.88;
+
+    private static final DateTimeFormatter DOT_DATE_FORMAT = DateTimeFormatter.ofPattern("dd.MM.yyyy");
+    private static final DateTimeFormatter DD_MM_YYYY_FORMAT = DateTimeFormatter.ofPattern("dd-MM-yyyy");
+
+    private static final List<String> REG_NUMBER_ALIASES = List.of(
+            "register number", "reg number", "reg no", "register no",
+            "registration number", "reg. no", "reg. number"
+    );
+    private static final List<String> NAME_ALIASES = List.of("name", "student name");
+    private static final List<String> GENERIC_USERNAME_ALIASES = List.of(
+            "username", "user name", "handle", "user id"
+    );
+    private static final Set<String> SUMMARY_MARKERS = Set.of("ATTENDED", "NOT ATTENDED", "TOTAL");
+
+    /**
+     * Raised when a workbook or sheet uses features this patcher intentionally declines to modify.
+     */
+    public static class UnsupportedSheetException extends IOException {
+        public UnsupportedSheetException(String message) {
+            super(message);
+        }
+    }
+
+    /**
+     * Result metadata returned by a streaming patch run.
+     */
+    public record PatchReport(
+            Path outputFile,
+            long contentLength,
+            List<String> skippedContests,
+            List<String> patchedSheets,
+            Map<String, SheetPatchDetail> sheetDetails,
+            boolean stylesXmlTouched,
+            boolean sharedStringsTouched,
+            boolean workbookFullCalcSet,
+            List<String> warnings
+    ) {
+    }
+
+    public record SheetPatchDetail(
+            String sheetName,
+            String zipEntryPath,
+            int headerRowIdx,
+            int firstWrittenCol,
+            int addedColumnCount,
+            int addedMergeCount,
+            String reusedHeaderStyle,
+            String reusedDataStyle,
+            String reusedYesStyle,
+            String reusedNoStyle
+    ) {
+    }
+
+    private record NewCellSpec(int colIdx, String styleIdx, boolean isNumber, String value) {
+    }
+
+    private record MergeRect(int firstRow, int firstCol, int lastRow, int lastCol) {
+        String toRef() {
+            return colIndexToLetters(firstCol) + (firstRow + 1) + ":" + colIndexToLetters(lastCol) + (lastRow + 1);
+        }
+
+        boolean coversCol(int col) {
+            return col >= firstCol && col <= lastCol;
+        }
+
+        boolean contains(int row0, int col0) {
+            return row0 >= firstRow && row0 <= lastRow && col0 >= firstCol && col0 <= lastCol;
+        }
+    }
+
+    private record ContestHeaderSpec(
+            String fullLabel,
+            String attended,
+            String solved,
+            String fullAttended,
+            String fullSolved,
+            String topLabel,
+            String fullTopLabel,
+            String legacyDotTopLabel,
+            boolean truncated,
+            String fullContestName
+    ) {
+    }
+
+    private record SheetPlan(
+            String platform,
+            String sheetName,
+            String zipEntryPath,
+            int headerRowIdx,
+            int regIdx,
+            int nameIdx,
+            int userIdx,
+            int maxExistingCol,
+            int maxExistingRow,
+            int firstWrittenCol,
+            int addedColumnCount,
+            int maxFinalCol,
+            int maxFinalRow,
+            boolean hasExistingCols,
+            boolean hasExistingMergeCells,
+            boolean hasFormulas,
+            List<int[]> existingColRanges,
+            Map<Integer, List<NewCellSpec>> newCellsByRow0,
+            List<MergeRect> newMerges,
+            List<Integer> newWidthCols,
+            SheetPatchDetail detail
+    ) {
+    }
+
+    private static class ScanState {
+        boolean hasProtection = false;
+        boolean hasTableParts = false;
+        boolean hasAutoFilter = false;
+        boolean hasFormulas = false;
+        boolean hasCols = false;
+        boolean hasMergeCells = false;
+        int maxRow0 = -1;
+        int maxCol0 = -1;
+        Set<Integer> occupiedCols = new HashSet<>();
+        Set<Integer> hiddenCols = new HashSet<>();
+        Set<Integer> sharedFormulaCols = new HashSet<>();
+        List<int[]> existingColRanges = new ArrayList<>();
+        List<MergeRect> merges = new ArrayList<>();
+        // Small header rows (0..9) for header detection & duplicate checks
+        Map<Integer, Map<Integer, String>> headerRowValues = new HashMap<>();
+        Map<Integer, Map<Integer, String>> headerRowStyles = new HashMap<>();
+        // Per-row student identity cells: row0 -> col -> text
+        Map<Integer, Map<Integer, String>> rowIdentity = new HashMap<>();
+        // Track sample style indices from existing cells
+        String yesStyle = null;
+        String noStyle = null;
+        String dataStyle = null;
+        String headerStyle = null;
+    }
+
+    private static XMLInputFactory createSafeInputFactory() {
+        XMLInputFactory factory = XMLInputFactory.newInstance();
+        factory.setProperty(XMLInputFactory.SUPPORT_DTD, false);
+        factory.setProperty(XMLInputFactory.IS_SUPPORTING_EXTERNAL_ENTITIES, false);
+        factory.setProperty(XMLInputFactory.IS_COALESCING, true);
+        return factory;
+    }
+
+    /**
+     * Patches one or more platform sheets in inputFile and writes the updated workbook to outputFile.
+     * Input file is never modified.
+     */
+    public PatchReport patchToFile(
+            Path inputFile,
+            Path outputFile,
+            List<ExcelWriterService.PlatformTaskPair> pairs,
+            String duplicateAction
+    ) throws IOException {
+        boolean overwriteDuplicates = "overwrite".equalsIgnoreCase(duplicateAction);
+        List<String> skippedContests = new ArrayList<>();
+        List<String> patchedSheets = new ArrayList<>();
+        Map<String, SheetPatchDetail> sheetDetails = new LinkedHashMap<>();
+        List<String> warnings = new ArrayList<>();
+        boolean anyFormulas = false;
+
+        XMLInputFactory xmlIn = createSafeInputFactory();
+        XMLOutputFactory xmlOut = XMLOutputFactory.newInstance();
+
+        try (ZipFile zip = new ZipFile(inputFile.toFile(), StandardCharsets.UTF_8)) {
+            Map<String, String> rels = parseWorkbookRels(zip, xmlIn);
+            Map<String, String> sheetNameToPath = parseWorkbookSheets(zip, xmlIn, rels);
+            List<String> sharedStrings = loadSharedStringsIfPresent(zip, xmlIn);
+
+            Map<String, SheetPlan> plansByEntryPath = new LinkedHashMap<>();
+            for (ExcelWriterService.PlatformTaskPair pair : pairs) {
+                String platform = pair.platform();
+                String matchedSheetName = findMatchingSheetName(sheetNameToPath.keySet(), platform);
+                if (matchedSheetName == null) {
+                    throw new UnsupportedSheetException(
+                            "No dedicated '" + platform + "' sheet found (creating a new sheet requires POI fallback)."
+                    );
+                }
+                String entryPath = sheetNameToPath.get(matchedSheetName);
+                ZipEntry sheetEntry = zip.getEntry(entryPath);
+                if (sheetEntry == null) {
+                    throw new UnsupportedSheetException("Worksheet XML entry not found: " + entryPath);
+                }
+                if (plansByEntryPath.containsKey(entryPath)) {
+                    throw new UnsupportedSheetException("Duplicate target sheet in same patch request: " + matchedSheetName);
+                }
+
+                SheetPlan plan = scanAndPlanSheet(
+                        zip, sheetEntry, xmlIn, sharedStrings,
+                        platform, matchedSheetName, entryPath, pair.task(),
+                        overwriteDuplicates, skippedContests, warnings
+                );
+                if (plan != null) {
+                    plansByEntryPath.put(entryPath, plan);
+                    patchedSheets.add(matchedSheetName);
+                    sheetDetails.put(matchedSheetName, plan.detail());
+                    if (plan.hasFormulas()) {
+                        anyFormulas = true;
+                    }
+                }
+            }
+
+            boolean hasCalcChain = zip.getEntry("xl/calcChain.xml") != null;
+            boolean setFullCalc = anyFormulas || hasCalcChain;
+            try (ZipOutputStream zos = new ZipOutputStream(new BufferedOutputStream(Files.newOutputStream(outputFile)))) {
+                byte[] buffer = new byte[16 * 1024];
+                Enumeration<? extends ZipEntry> entries = zip.entries();
+                while (entries.hasMoreElements()) {
+                    ZipEntry src = entries.nextElement();
+                    String name = src.getName();
+                    ZipEntry dst = new ZipEntry(name);
+                    zos.putNextEntry(dst);
+
+                    SheetPlan plan = plansByEntryPath.get(name);
+                    if (plan != null) {
+                        try (InputStream in = new BufferedInputStream(zip.getInputStream(src))) {
+                            rewriteSheetXml(in, zos, xmlIn, xmlOut, plan);
+                        }
+                    } else if (setFullCalc && "xl/workbook.xml".equals(name)) {
+                        try (InputStream in = new BufferedInputStream(zip.getInputStream(src))) {
+                            rewriteWorkbookFullCalc(in, zos, xmlIn, xmlOut);
+                        }
+                    } else {
+                        try (InputStream in = zip.getInputStream(src)) {
+                            int n;
+                            while ((n = in.read(buffer)) >= 0) {
+                                zos.write(buffer, 0, n);
+                            }
+                        }
+                    }
+                    zos.closeEntry();
+                }
+            }
+
+            return new PatchReport(
+                    outputFile,
+                    Files.size(outputFile),
+                    List.copyOf(skippedContests),
+                    List.copyOf(patchedSheets),
+                    sheetDetails,
+                    false, // styles.xml untouched
+                    false, // sharedStrings.xml untouched
+                    setFullCalc,
+                    List.copyOf(warnings)
+            );
+        } catch (UnsupportedSheetException ex) {
+            throw ex;
+        } catch (XMLStreamException ex) {
+            throw new UnsupportedSheetException("XML streaming error: " + ex.getMessage());
+        }
+    }
+
+    private SheetPlan scanAndPlanSheet(
+            ZipFile zip,
+            ZipEntry entry,
+            XMLInputFactory xmlIn,
+            List<String> sharedStrings,
+            String platform,
+            String sheetName,
+            String entryPath,
+            FetchTaskStatus task,
+            boolean overwriteDuplicates,
+            List<String> skippedContests,
+            List<String> warnings
+    ) throws IOException, XMLStreamException {
+        ScanState state = new ScanState();
+        try (InputStream in = new BufferedInputStream(zip.getInputStream(entry))) {
+            XMLStreamReader r = xmlIn.createXMLStreamReader(in);
+            int curRow0 = -1;
+            int curCol0 = -1;
+            String curType = null;
+            String curStyle = null;
+            boolean inValue = false;
+            boolean inInlineT = false;
+            boolean inFormula = false;
+            boolean curHasFormula = false;
+            boolean curIsSharedFormula = false;
+            StringBuilder textBuf = new StringBuilder();
+
+            while (r.hasNext()) {
+                int ev = r.next();
+                if (ev == XMLStreamConstants.START_ELEMENT) {
+                    String local = r.getLocalName();
+                    switch (local) {
+                        case "sheetProtection" -> state.hasProtection = true;
+                        case "tableParts" -> state.hasTableParts = true;
+                        case "autoFilter" -> state.hasAutoFilter = true;
+                        case "cols" -> state.hasCols = true;
+                        case "mergeCells" -> state.hasMergeCells = true;
+                        case "col" -> {
+                            int min = parseIntAttr(r, "min", -1);
+                            int max = parseIntAttr(r, "max", -1);
+                            String hidden = r.getAttributeValue(null, "hidden");
+                            if (min > 0 && max >= min) {
+                                state.existingColRanges.add(new int[]{min, max});
+                                if ("1".equals(hidden) || "true".equalsIgnoreCase(hidden)) {
+                                    for (int c = min - 1; c <= max - 1; c++) {
+                                        state.hiddenCols.add(c);
+                                    }
+                                }
+                            }
+                        }
+                        case "mergeCell" -> {
+                            String ref = r.getAttributeValue(null, "ref");
+                            MergeRect rect = parseMergeRef(ref);
+                            if (rect != null) {
+                                state.merges.add(rect);
+                                for (int c = rect.firstCol(); c <= rect.lastCol(); c++) {
+                                    state.occupiedCols.add(c);
+                                    if (c > state.maxCol0) {
+                                        state.maxCol0 = c;
+                                    }
+                                }
+                                if (rect.lastRow() > state.maxRow0) {
+                                    state.maxRow0 = rect.lastRow();
+                                }
+                            }
+                        }
+                        case "row" -> {
+                            int rNum = parseIntAttr(r, "r", curRow0 + 2);
+                            curRow0 = rNum - 1;
+                            if (curRow0 > state.maxRow0) {
+                                state.maxRow0 = curRow0;
+                            }
+                        }
+                        case "c" -> {
+                            String ref = r.getAttributeValue(null, "r");
+                            curCol0 = ref != null ? parseColIndex(ref) : (curCol0 + 1);
+                            curType = r.getAttributeValue(null, "t");
+                            curStyle = r.getAttributeValue(null, "s");
+                            curHasFormula = false;
+                            curIsSharedFormula = false;
+                            textBuf.setLength(0);
+                            if (curCol0 > state.maxCol0) {
+                                state.maxCol0 = curCol0;
+                            }
+                        }
+                        case "f" -> {
+                            inFormula = true;
+                            curHasFormula = true;
+                            state.hasFormulas = true;
+                            String ft = r.getAttributeValue(null, "t");
+                            if ("shared".equals(ft)) {
+                                curIsSharedFormula = true;
+                            }
+                        }
+                        case "v" -> {
+                            inValue = true;
+                            textBuf.setLength(0);
+                        }
+                        case "t" -> {
+                            if ("inlineStr".equals(curType)) {
+                                inInlineT = true;
+                            }
+                        }
+                        default -> {
+                        }
+                    }
+                } else if (ev == XMLStreamConstants.CHARACTERS || ev == XMLStreamConstants.CDATA) {
+                    if (inValue || inInlineT) {
+                        textBuf.append(r.getText());
+                    }
+                } else if (ev == XMLStreamConstants.END_ELEMENT) {
+                    String local = r.getLocalName();
+                    switch (local) {
+                        case "f" -> inFormula = false;
+                        case "v" -> inValue = false;
+                        case "t" -> inInlineT = false;
+                        case "c" -> {
+                            String resolved = resolveCellText(curType, textBuf.toString(), sharedStrings);
+                            boolean nonEmpty = curHasFormula || (resolved != null && !resolved.trim().isEmpty());
+                            if (nonEmpty && curCol0 >= 0) {
+                                state.occupiedCols.add(curCol0);
+                                if (curIsSharedFormula) {
+                                    state.sharedFormulaCols.add(curCol0);
+                                }
+                                if (curRow0 >= 0 && curRow0 < MAX_HEADER_SCAN_ROWS) {
+                                    state.headerRowValues
+                                            .computeIfAbsent(curRow0, ignored -> new HashMap<>())
+                                            .put(curCol0, resolved != null ? resolved.trim() : "");
+                                    if (curStyle != null) {
+                                        state.headerRowStyles
+                                                .computeIfAbsent(curRow0, ignored -> new HashMap<>())
+                                                .put(curCol0, curStyle);
+                                    }
+                                }
+                                // Keep only first 10 columns for student identity matching (low memory!)
+                                if (curRow0 >= 0 && curCol0 <= 9) {
+                                    state.rowIdentity
+                                            .computeIfAbsent(curRow0, ignored -> new HashMap<>())
+                                            .put(curCol0, resolved != null ? resolved.trim() : "");
+                                }
+                                if (curStyle != null && resolved != null) {
+                                    String trimmed = resolved.trim();
+                                    if (state.yesStyle == null && "Yes".equalsIgnoreCase(trimmed)) {
+                                        state.yesStyle = curStyle;
+                                    } else if (state.noStyle == null && "No".equalsIgnoreCase(trimmed)) {
+                                        state.noStyle = curStyle;
+                                    }
+                                }
+                            }
+                            curType = null;
+                            curStyle = null;
+                            curHasFormula = false;
+                            curIsSharedFormula = false;
+                        }
+                        default -> {
+                        }
+                    }
+                }
+            }
+            r.close();
+        }
+
+        if (state.hasProtection) {
+            throw new UnsupportedSheetException("Sheet '" + sheetName + "' is protected.");
+        }
+        if (state.hasTableParts) {
+            throw new UnsupportedSheetException("Sheet '" + sheetName + "' contains an Excel table.");
+        }
+        if (state.hasAutoFilter) {
+            throw new UnsupportedSheetException("Sheet '" + sheetName + "' contains an autoFilter range.");
+        }
+
+        // Detect header row + reg/name/user columns
+        int[] headerMatch = detectHeaderRow(state.headerRowValues, platform);
+        if (headerMatch == null) {
+            throw new UnsupportedSheetException("Could not detect required header columns in sheet '" + sheetName + "'.");
+        }
+        int headerRowIdx = headerMatch[0];
+        int regIdx = headerMatch[1];
+        int nameIdx = headerMatch[2];
+        int userIdx = headerMatch[3];
+
+        // Pick reusable style indexes from the existing sheet (styles.xml is NEVER rewritten)
+        Map<Integer, String> hStyles = state.headerRowStyles.getOrDefault(headerRowIdx, Map.of());
+        state.headerStyle = hStyles.getOrDefault(userIdx, hStyles.values().stream().findFirst().orElse(null));
+        if (state.dataStyle == null) {
+            // Try grabbing a style from headerRowIdx + 1..3 in the header scan window
+            for (int r0 = headerRowIdx + 1; r0 < MAX_HEADER_SCAN_ROWS; r0++) {
+                Map<Integer, String> rowStyles = state.headerRowStyles.get(r0);
+                if (rowStyles != null && rowStyles.containsKey(userIdx)) {
+                    state.dataStyle = rowStyles.get(userIdx);
+                    break;
+                }
+            }
+        }
+        if (state.dataStyle == null) {
+            state.dataStyle = state.headerStyle;
+        }
+        if (state.yesStyle == null) {
+            state.yesStyle = state.dataStyle;
+        }
+        if (state.noStyle == null) {
+            state.noStyle = state.dataStyle;
+        }
+
+        boolean isContest = "CONTEST".equalsIgnoreCase(task.featureType());
+        Set<Integer> reservedCols = new HashSet<>(state.occupiedCols);
+        // Treat hidden columns as occupied so we never silently write into a hidden column
+        if (!state.hiddenCols.isEmpty()) {
+            reservedCols.addAll(state.hiddenCols);
+            warnings.add("Sheet '" + sheetName + "' has " + state.hiddenCols.size() + " hidden column(s); skipped them.");
+        }
+
+        Map<Integer, List<NewCellSpec>> newCellsByRow0 = new HashMap<>();
+        List<MergeRect> newMerges = new ArrayList<>();
+        List<Integer> newWidthCols = new ArrayList<>();
+        int firstWrittenCol = -1;
+        int addedCols = 0;
+        int maxFinalCol = state.maxCol0;
+        int maxFinalRow = state.maxRow0;
+
+        if (isContest) {
+            List<ContestSelection> contests = resolveOrderedContests(platform, task);
+            for (ContestSelection contest : contests) {
+                ContestHeaderSpec spec = formatContestHeaders(contest.contestDate(), contest.displayTitle());
+                int existingCol = findExistingContestColumn(state, headerRowIdx, spec);
+
+                int startCol;
+                if (existingCol >= 0) {
+                    if (!overwriteDuplicates) {
+                        skippedContests.add(platform + ": " + spec.fullLabel());
+                        continue;
+                    }
+                    throw new UnsupportedSheetException(
+                            "Overwriting existing contest column in '" + sheetName + "' requires POI fallback."
+                    );
+                } else {
+                    startCol = findFirstEmptyColumns(reservedCols, 2);
+                }
+
+                if (state.sharedFormulaCols.contains(startCol) || state.sharedFormulaCols.contains(startCol + 1)) {
+                    throw new UnsupportedSheetException("Shared formula overlaps target column in '" + sheetName + "'.");
+                }
+
+                if (firstWrittenCol < 0) {
+                    firstWrittenCol = startCol;
+                }
+                reservedCols.add(startCol);
+                reservedCols.add(startCol + 1);
+                newWidthCols.add(startCol);
+                newWidthCols.add(startCol + 1);
+                addedCols += 2;
+                maxFinalCol = Math.max(maxFinalCol, startCol + 1);
+
+                // Headers
+                if (headerRowIdx >= 1) {
+                    addCell(newCellsByRow0, headerRowIdx - 1, startCol, state.headerStyle, false, spec.topLabel());
+                    addCell(newCellsByRow0, headerRowIdx - 1, startCol + 1, state.headerStyle, false, "");
+                    newMerges.add(new MergeRect(headerRowIdx - 1, startCol, headerRowIdx - 1, startCol + 1));
+
+                    addCell(newCellsByRow0, headerRowIdx, startCol, state.headerStyle, false, "ATTENDED\nYES / NO");
+                    addCell(newCellsByRow0, headerRowIdx, startCol + 1, state.headerStyle, false, "NO OF\nPROBLEMS\nSOLVED");
+                } else {
+                    addCell(newCellsByRow0, 0, startCol, state.headerStyle, false, spec.attended());
+                    addCell(newCellsByRow0, 0, startCol + 1, state.headerStyle, false, spec.solved());
+                }
+
+                // Student rows
+                Map<String, ContestStudentResult> byRegNo = indexResultsByRegNo(resolveContestResults(task, contest.contestKey()));
+                int firstDataRow = headerRowIdx + 1;
+                for (int r0 = firstDataRow; r0 <= state.maxRow0; r0++) {
+                    Map<Integer, String> id = state.rowIdentity.get(r0);
+                    if (id == null) {
+                        continue;
+                    }
+                    String regNo = id.getOrDefault(regIdx, "");
+                    String name = id.getOrDefault(nameIdx, "");
+                    String username = id.getOrDefault(userIdx, "");
+                    if (regNo.isEmpty() && name.isEmpty() && username.isEmpty()) {
+                        continue;
+                    }
+                    if (regNo.isEmpty() && isSummaryFooterRow(username)) {
+                        break;
+                    }
+                    if (regNo.isEmpty()) {
+                        continue;
+                    }
+                    ContestStudentResult res = byRegNo.get(normalizeKey(regNo));
+                    if (res == null) {
+                        addCell(newCellsByRow0, r0, startCol, state.noStyle, false, "Error");
+                        addCell(newCellsByRow0, r0, startCol + 1, state.noStyle, false, "Error");
+                    } else {
+                        String attStyle = "Yes".equalsIgnoreCase(res.attended())
+                                ? state.yesStyle
+                                : ("No".equalsIgnoreCase(res.attended()) ? state.noStyle : state.dataStyle);
+                        addCell(newCellsByRow0, r0, startCol, attStyle, false, res.attended());
+
+                        Integer solvedInt = tryParseInt(res.problemsSolved());
+                        if (solvedInt != null) {
+                            addCell(newCellsByRow0, r0, startCol + 1, state.dataStyle, true, String.valueOf(solvedInt));
+                        } else {
+                            String val = res.problemsSolved() != null ? res.problemsSolved() : "Error";
+                            addCell(newCellsByRow0, r0, startCol + 1, state.dataStyle, false, val);
+                        }
+                    }
+                    maxFinalRow = Math.max(maxFinalRow, r0);
+                }
+            }
+        } else {
+            int startCol = findFirstEmptyColumns(reservedCols, 1);
+            if (state.sharedFormulaCols.contains(startCol)) {
+                throw new UnsupportedSheetException("Shared formula overlaps target column in '" + sheetName + "'.");
+            }
+            firstWrittenCol = startCol;
+            newWidthCols.add(startCol);
+            addedCols = 1;
+            maxFinalCol = Math.max(maxFinalCol, startCol);
+
+            String startIso = task.contestDate() != null ? task.contestDate().trim() : "";
+            String endIso = task.endDate() != null ? task.endDate().trim() : "";
+            boolean isRange = "RANGE".equalsIgnoreCase(task.featureType()) && !endIso.isEmpty() && !endIso.equals(startIso);
+            if (headerRowIdx >= 1) {
+                String dotStart = formatDotDate(startIso);
+                String dotEnd = formatDotDate(endIso);
+                addCell(newCellsByRow0, headerRowIdx - 1, startCol, state.headerStyle, false,
+                        isRange ? "DATE: " + dotStart + " to " + dotEnd : "DATE: " + dotStart);
+                addCell(newCellsByRow0, headerRowIdx, startCol, state.headerStyle, false, "NO OF\nPROBLEMS\nSOLVED");
+            } else {
+                addCell(newCellsByRow0, 0, startCol, state.headerStyle, false,
+                        isRange ? startIso + " to " + endIso + " Solved" : startIso + " Solved");
+            }
+
+            Map<String, ContestStudentResult> byRegNo = indexResultsByRegNo(task.results());
+            for (int r0 = headerRowIdx + 1; r0 <= state.maxRow0; r0++) {
+                Map<Integer, String> id = state.rowIdentity.get(r0);
+                if (id == null) {
+                    continue;
+                }
+                String regNo = id.getOrDefault(regIdx, "");
+                String name = id.getOrDefault(nameIdx, "");
+                String username = id.getOrDefault(userIdx, "");
+                if (regNo.isEmpty() && name.isEmpty() && username.isEmpty()) {
+                    continue;
+                }
+                if (regNo.isEmpty() && isSummaryFooterRow(username)) {
+                    break;
+                }
+                if (regNo.isEmpty()) {
+                    continue;
+                }
+                ContestStudentResult res = byRegNo.get(normalizeKey(regNo));
+                Integer solvedInt = res != null ? tryParseInt(res.problemsSolved()) : null;
+                if (solvedInt != null) {
+                    addCell(newCellsByRow0, r0, startCol, state.dataStyle, true, String.valueOf(solvedInt));
+                } else {
+                    String val = res != null && res.problemsSolved() != null ? res.problemsSolved() : "Error";
+                    addCell(newCellsByRow0, r0, startCol, state.dataStyle, false, val);
+                }
+            }
+        }
+
+        if (addedCols == 0) {
+            return null;
+        }
+
+        // Sort each row's new cells strictly by ascending column index (OOXML requirement)
+        for (List<NewCellSpec> list : newCellsByRow0.values()) {
+            list.sort(Comparator.comparingInt(NewCellSpec::colIdx));
+        }
+
+        SheetPatchDetail detail = new SheetPatchDetail(
+                sheetName,
+                entryPath,
+                headerRowIdx,
+                firstWrittenCol,
+                addedCols,
+                newMerges.size(),
+                state.headerStyle,
+                state.dataStyle,
+                state.yesStyle,
+                state.noStyle
+        );
+
+        return new SheetPlan(
+                platform, sheetName, entryPath, headerRowIdx, regIdx, nameIdx, userIdx,
+                state.maxCol0, state.maxRow0, firstWrittenCol, addedCols,
+                maxFinalCol, maxFinalRow, state.hasCols, state.hasMergeCells, state.hasFormulas,
+                state.existingColRanges, newCellsByRow0, newMerges, newWidthCols, detail
+        );
+    }
+
+    private void rewriteSheetXml(
+            InputStream in,
+            OutputStream out,
+            XMLInputFactory xmlIn,
+            XMLOutputFactory xmlOut,
+            SheetPlan plan
+    ) throws XMLStreamException {
+        XMLStreamReader r = xmlIn.createXMLStreamReader(in);
+        XMLStreamWriter w = xmlOut.createXMLStreamWriter(out, StandardCharsets.UTF_8.name());
+
+        boolean wroteCols = false;
+        boolean wroteMerges = false;
+        int curRow0 = -1;
+        String newDimRef = "A1:" + colIndexToLetters(Math.max(0, plan.maxFinalCol())) + (Math.max(0, plan.maxFinalRow()) + 1);
+        List<Integer> safeWidthCols = filterSafeWidthCols(plan.newWidthCols(), plan.existingColRanges());
+
+        // Track remaining target rows in case any row didn't exist yet inside sheetData
+        TreeMap<Integer, List<NewCellSpec>> pendingRows = new TreeMap<>(plan.newCellsByRow0());
+
+        while (r.hasNext()) {
+            int ev = r.next();
+            switch (ev) {
+                case XMLStreamConstants.START_DOCUMENT -> w.writeStartDocument("UTF-8", "1.0");
+                case XMLStreamConstants.START_ELEMENT -> {
+                    String local = r.getLocalName();
+                    if ("dimension".equals(local)) {
+                        writeStartElementWithAttrs(r, w, Map.of("ref", newDimRef));
+                    } else if ("sheetData".equals(local)) {
+                        if (!plan.hasExistingCols() && !wroteCols && !safeWidthCols.isEmpty()) {
+                            w.writeStartElement(MAIN_NS, "cols");
+                            writeNewColEntries(w, safeWidthCols);
+                            w.writeEndElement();
+                            wroteCols = true;
+                        }
+                        writeStartElementWithAttrs(r, w, Map.of());
+                    } else if ("row".equals(local)) {
+                        int rNum = parseIntAttr(r, "r", curRow0 + 2);
+                        curRow0 = rNum - 1;
+                        // Emit any missing target rows that belong before this row
+                        while (!pendingRows.isEmpty() && pendingRows.firstKey() < curRow0) {
+                            Map.Entry<Integer, List<NewCellSpec>> missing = pendingRows.pollFirstEntry();
+                            writeSyntheticRow(w, missing.getKey(), missing.getValue());
+                        }
+                        String spans = r.getAttributeValue(null, "spans");
+                        if (spans != null && pendingRows.containsKey(curRow0)) {
+                            int firstSpan = 1;
+                            int colon = spans.indexOf(':');
+                            if (colon > 0) {
+                                try {
+                                    firstSpan = Integer.parseInt(spans.substring(0, colon));
+                                } catch (NumberFormatException ignored) {
+                                    firstSpan = 1;
+                                }
+                            }
+                            String newSpans = firstSpan + ":" + (plan.maxFinalCol() + 1);
+                            writeStartElementWithAttrs(r, w, Map.of("spans", newSpans));
+                        } else {
+                            writeStartElementWithAttrs(r, w, Map.of());
+                        }
+                    } else if ("mergeCells".equals(local)) {
+                        int existingCount = parseIntAttr(r, "count", 0);
+                        int newCount = existingCount + plan.newMerges().size();
+                        writeStartElementWithAttrs(r, w, Map.of("count", String.valueOf(newCount)));
+                    } else {
+                        writeStartElementWithAttrs(r, w, Map.of());
+                    }
+                }
+                case XMLStreamConstants.CHARACTERS -> w.writeCharacters(r.getTextCharacters(), r.getTextStart(), r.getTextLength());
+                case XMLStreamConstants.CDATA -> w.writeCData(r.getText());
+                case XMLStreamConstants.END_ELEMENT -> {
+                    String local = r.getLocalName();
+                    if ("cols".equals(local) && !wroteCols && !safeWidthCols.isEmpty()) {
+                        writeNewColEntries(w, safeWidthCols);
+                        wroteCols = true;
+                        w.writeEndElement();
+                    } else if ("row".equals(local)) {
+                        List<NewCellSpec> toAppend = pendingRows.remove(curRow0);
+                        if (toAppend != null && !toAppend.isEmpty()) {
+                            for (NewCellSpec cell : toAppend) {
+                                writeNewCell(w, curRow0, cell);
+                            }
+                        }
+                        w.writeEndElement();
+                    } else if ("sheetData".equals(local)) {
+                        // Emit any remaining synthetic rows after the last existing row
+                        while (!pendingRows.isEmpty()) {
+                            Map.Entry<Integer, List<NewCellSpec>> missing = pendingRows.pollFirstEntry();
+                            writeSyntheticRow(w, missing.getKey(), missing.getValue());
+                        }
+                        w.writeEndElement();
+                        if (!plan.hasExistingMergeCells() && !wroteMerges && !plan.newMerges().isEmpty()) {
+                            w.writeStartElement(MAIN_NS, "mergeCells");
+                            w.writeAttribute("count", String.valueOf(plan.newMerges().size()));
+                            for (MergeRect m : plan.newMerges()) {
+                                w.writeEmptyElement(MAIN_NS, "mergeCell");
+                                w.writeAttribute("ref", m.toRef());
+                            }
+                            w.writeEndElement();
+                            wroteMerges = true;
+                        }
+                    } else if ("mergeCells".equals(local) && !wroteMerges && !plan.newMerges().isEmpty()) {
+                        for (MergeRect m : plan.newMerges()) {
+                            w.writeEmptyElement(MAIN_NS, "mergeCell");
+                            w.writeAttribute("ref", m.toRef());
+                        }
+                        wroteMerges = true;
+                        w.writeEndElement();
+                    } else {
+                        w.writeEndElement();
+                    }
+                }
+                case XMLStreamConstants.END_DOCUMENT -> w.writeEndDocument();
+                default -> {
+                }
+            }
+        }
+        w.flush();
+        w.close();
+        r.close();
+    }
+
+    private void rewriteWorkbookFullCalc(
+            InputStream in,
+            OutputStream out,
+            XMLInputFactory xmlIn,
+            XMLOutputFactory xmlOut
+    ) throws XMLStreamException {
+        XMLStreamReader r = xmlIn.createXMLStreamReader(in);
+        XMLStreamWriter w = xmlOut.createXMLStreamWriter(out, StandardCharsets.UTF_8.name());
+        boolean sawCalcPr = false;
+        while (r.hasNext()) {
+            int ev = r.next();
+            switch (ev) {
+                case XMLStreamConstants.START_DOCUMENT -> w.writeStartDocument("UTF-8", "1.0");
+                case XMLStreamConstants.START_ELEMENT -> {
+                    if ("calcPr".equals(r.getLocalName())) {
+                        sawCalcPr = true;
+                        writeStartElementWithAttrs(r, w, Map.of("fullCalcOnLoad", "1"));
+                    } else {
+                        writeStartElementWithAttrs(r, w, Map.of());
+                    }
+                }
+                case XMLStreamConstants.CHARACTERS -> w.writeCharacters(r.getTextCharacters(), r.getTextStart(), r.getTextLength());
+                case XMLStreamConstants.CDATA -> w.writeCData(r.getText());
+                case XMLStreamConstants.END_ELEMENT -> {
+                    if ("workbook".equals(r.getLocalName()) && !sawCalcPr) {
+                        w.writeEmptyElement(MAIN_NS, "calcPr");
+                        w.writeAttribute("fullCalcOnLoad", "1");
+                    }
+                    w.writeEndElement();
+                }
+                case XMLStreamConstants.END_DOCUMENT -> w.writeEndDocument();
+                default -> {
+                }
+            }
+        }
+        w.flush();
+        w.close();
+        r.close();
+    }
+
+    private void writeStartElementWithAttrs(
+            XMLStreamReader r,
+            XMLStreamWriter w,
+            Map<String, String> overrides
+    ) throws XMLStreamException {
+        String prefix = r.getPrefix();
+        String ns = r.getNamespaceURI();
+        String local = r.getLocalName();
+        if (ns != null && !ns.isEmpty()) {
+            w.writeStartElement(prefix != null ? prefix : "", local, ns);
+        } else {
+            w.writeStartElement(local);
+        }
+        for (int i = 0; i < r.getNamespaceCount(); i++) {
+            String nsPrefix = r.getNamespacePrefix(i);
+            String nsUri = r.getNamespaceURI(i);
+            if (nsPrefix == null || nsPrefix.isEmpty()) {
+                w.writeDefaultNamespace(nsUri);
+            } else {
+                w.writeNamespace(nsPrefix, nsUri);
+            }
+        }
+        Set<String> written = new HashSet<>();
+        for (int i = 0; i < r.getAttributeCount(); i++) {
+            String attrLocal = r.getAttributeLocalName(i);
+            String attrNs = r.getAttributeNamespace(i);
+            String attrPrefix = r.getAttributePrefix(i);
+            String val = overrides.containsKey(attrLocal) && (attrNs == null || attrNs.isEmpty())
+                    ? overrides.get(attrLocal)
+                    : r.getAttributeValue(i);
+            if (attrNs != null && !attrNs.isEmpty()) {
+                w.writeAttribute(attrPrefix != null ? attrPrefix : "", attrNs, attrLocal, val);
+            } else {
+                w.writeAttribute(attrLocal, val);
+                written.add(attrLocal);
+            }
+        }
+        for (Map.Entry<String, String> ov : overrides.entrySet()) {
+            if (!written.contains(ov.getKey())) {
+                w.writeAttribute(ov.getKey(), ov.getValue());
+            }
+        }
+    }
+
+    private void writeSyntheticRow(XMLStreamWriter w, int row0, List<NewCellSpec> cells) throws XMLStreamException {
+        w.writeStartElement(MAIN_NS, "row");
+        w.writeAttribute("r", String.valueOf(row0 + 1));
+        for (NewCellSpec cell : cells) {
+            writeNewCell(w, row0, cell);
+        }
+        w.writeEndElement();
+    }
+
+    private void writeNewCell(XMLStreamWriter w, int row0, NewCellSpec cell) throws XMLStreamException {
+        String ref = colIndexToLetters(cell.colIdx()) + (row0 + 1);
+        w.writeStartElement(MAIN_NS, "c");
+        w.writeAttribute("r", ref);
+        if (cell.styleIdx() != null && !cell.styleIdx().isEmpty()) {
+            w.writeAttribute("s", cell.styleIdx());
+        }
+        if (cell.isNumber()) {
+            w.writeStartElement(MAIN_NS, "v");
+            w.writeCharacters(cell.value());
+            w.writeEndElement();
+        } else {
+            w.writeAttribute("t", "inlineStr");
+            w.writeStartElement(MAIN_NS, "is");
+            w.writeStartElement(MAIN_NS, "t");
+            String text = cell.value() != null ? cell.value() : "";
+            if (needsSpacePreserve(text)) {
+                w.writeAttribute("xml", "http://www.w3.org/XML/1998/namespace", "space", "preserve");
+            }
+            w.writeCharacters(text);
+            w.writeEndElement();
+            w.writeEndElement();
+        }
+        w.writeEndElement();
+    }
+
+    private void writeNewColEntries(XMLStreamWriter w, List<Integer> cols) throws XMLStreamException {
+        for (int col0 : cols) {
+            int col1 = col0 + 1;
+            w.writeEmptyElement(MAIN_NS, "col");
+            w.writeAttribute("min", String.valueOf(col1));
+            w.writeAttribute("max", String.valueOf(col1));
+            w.writeAttribute("width", String.valueOf(RESULT_COL_WIDTH));
+            w.writeAttribute("customWidth", "1");
+        }
+    }
+
+    private List<Integer> filterSafeWidthCols(List<Integer> newCols, List<int[]> existingRanges) {
+        List<Integer> safe = new ArrayList<>();
+        for (int col0 : newCols) {
+            int col1 = col0 + 1;
+            boolean overlaps = false;
+            for (int[] range : existingRanges) {
+                if (col1 >= range[0] && col1 <= range[1]) {
+                    overlaps = true;
+                    break;
+                }
+            }
+            if (!overlaps) {
+                safe.add(col0);
+            }
+        }
+        return safe;
+    }
+
+    private Map<String, String> parseWorkbookRels(ZipFile zip, XMLInputFactory xmlIn) throws IOException, XMLStreamException {
+        ZipEntry relsEntry = zip.getEntry("xl/_rels/workbook.xml.rels");
+        if (relsEntry == null) {
+            throw new UnsupportedSheetException("Missing xl/_rels/workbook.xml.rels");
+        }
+        Map<String, String> map = new HashMap<>();
+        try (InputStream in = zip.getInputStream(relsEntry)) {
+            XMLStreamReader r = xmlIn.createXMLStreamReader(in);
+            while (r.hasNext()) {
+                if (r.next() == XMLStreamConstants.START_ELEMENT && "Relationship".equals(r.getLocalName())) {
+                    String id = r.getAttributeValue(null, "Id");
+                    String target = r.getAttributeValue(null, "Target");
+                    if (id != null && target != null) {
+                        String norm = target.startsWith("/") ? target.substring(1) : (target.startsWith("xl/") ? target : "xl/" + target);
+                        map.put(id, norm);
+                    }
+                }
+            }
+            r.close();
+        }
+        return map;
+    }
+
+    private Map<String, String> parseWorkbookSheets(
+            ZipFile zip,
+            XMLInputFactory xmlIn,
+            Map<String, String> rels
+    ) throws IOException, XMLStreamException {
+        ZipEntry wbEntry = zip.getEntry("xl/workbook.xml");
+        if (wbEntry == null) {
+            throw new UnsupportedSheetException("Missing xl/workbook.xml");
+        }
+        Map<String, String> sheets = new LinkedHashMap<>();
+        try (InputStream in = zip.getInputStream(wbEntry)) {
+            XMLStreamReader r = xmlIn.createXMLStreamReader(in);
+            while (r.hasNext()) {
+                if (r.next() == XMLStreamConstants.START_ELEMENT && "sheet".equals(r.getLocalName())) {
+                    String name = r.getAttributeValue(null, "name");
+                    String rId = r.getAttributeValue(REL_NS, "id");
+                    if (name != null && rId != null && rels.containsKey(rId)) {
+                        sheets.put(name, rels.get(rId));
+                    }
+                }
+            }
+            r.close();
+        }
+        return sheets;
+    }
+
+    private List<String> loadSharedStringsIfPresent(ZipFile zip, XMLInputFactory xmlIn) throws IOException, XMLStreamException {
+        ZipEntry sstEntry = zip.getEntry("xl/sharedStrings.xml");
+        if (sstEntry == null) {
+            return List.of();
+        }
+        if (sstEntry.getSize() > MAX_SHARED_STRINGS_BYTES) {
+            throw new UnsupportedSheetException("sharedStrings.xml too large for low-memory scan.");
+        }
+        List<String> list = new ArrayList<>();
+        try (InputStream in = new BufferedInputStream(zip.getInputStream(sstEntry))) {
+            XMLStreamReader r = xmlIn.createXMLStreamReader(in);
+            boolean inSi = false;
+            boolean inT = false;
+            StringBuilder sb = new StringBuilder();
+            while (r.hasNext()) {
+                int ev = r.next();
+                if (ev == XMLStreamConstants.START_ELEMENT) {
+                    String local = r.getLocalName();
+                    if ("si".equals(local)) {
+                        inSi = true;
+                        sb.setLength(0);
+                    } else if (inSi && "t".equals(local)) {
+                        inT = true;
+                    }
+                } else if ((ev == XMLStreamConstants.CHARACTERS || ev == XMLStreamConstants.CDATA) && inT) {
+                    sb.append(r.getText());
+                } else if (ev == XMLStreamConstants.END_ELEMENT) {
+                    String local = r.getLocalName();
+                    if ("t".equals(local)) {
+                        inT = false;
+                    } else if ("si".equals(local)) {
+                        list.add(sb.toString());
+                        inSi = false;
+                    }
+                }
+            }
+            r.close();
+        }
+        return list;
+    }
+
+    private String findMatchingSheetName(Set<String> sheetNames, String platform) {
+        String target = normalizeHeader(platform);
+        for (String name : sheetNames) {
+            if (normalizeHeader(name).equals(target)) {
+                return name;
+            }
+        }
+        for (String name : sheetNames) {
+            if (normalizeHeader(name).contains(target)) {
+                return name;
+            }
+        }
+        return null;
+    }
+
+    private int[] detectHeaderRow(Map<Integer, Map<Integer, String>> headerRowValues, String platform) {
+        String platformLower = platform.toLowerCase(Locale.ROOT);
+        for (int r0 = 0; r0 < MAX_HEADER_SCAN_ROWS; r0++) {
+            Map<Integer, String> row = headerRowValues.get(r0);
+            if (row == null) {
+                continue;
+            }
+            int regIdx = -1;
+            int nameIdx = -1;
+            int userIdx = -1;
+            for (Map.Entry<Integer, String> e : row.entrySet()) {
+                String norm = normalizeHeader(e.getValue());
+                if (norm.isEmpty()) {
+                    continue;
+                }
+                if (regIdx < 0 && matchesAny(norm, REG_NUMBER_ALIASES)) {
+                    regIdx = e.getKey();
+                } else if (nameIdx < 0 && matchesAny(norm, NAME_ALIASES)) {
+                    nameIdx = e.getKey();
+                } else if (userIdx < 0 && (matchesAny(norm, GENERIC_USERNAME_ALIASES) || norm.contains(platformLower))) {
+                    userIdx = e.getKey();
+                }
+            }
+            if (regIdx >= 0 && nameIdx >= 0 && userIdx >= 0) {
+                return new int[]{r0, regIdx, nameIdx, userIdx};
+            }
+        }
+        return null;
+    }
+
+    private int findExistingContestColumn(ScanState state, int headerRowIdx, ContestHeaderSpec spec) {
+        int rowIdx = headerRowIdx >= 1 ? headerRowIdx - 1 : 0;
+        Map<Integer, String> row = state.headerRowValues.get(rowIdx);
+        if (row == null || row.isEmpty()) {
+            return -1;
+        }
+        String normShort = normalizeHeader(spec.attended());
+        String normFull = normalizeHeader(spec.fullAttended());
+        String normTopShort = normalizeHeader(spec.topLabel());
+        String normTopFull = normalizeHeader(spec.fullTopLabel());
+        String normLegacyDot = normalizeHeader(spec.legacyDotTopLabel());
+
+        for (Map.Entry<Integer, String> e : row.entrySet()) {
+            String cellText = normalizeHeader(e.getValue());
+            if (cellText.isEmpty()) {
+                continue;
+            }
+            if (headerRowIdx >= 1) {
+                if (cellText.equals(normTopShort)
+                        || cellText.equals(normTopFull)
+                        || (!normLegacyDot.isEmpty() && cellText.equals(normLegacyDot))) {
+                    return e.getKey();
+                }
+            } else if (cellText.equals(normShort) || cellText.equals(normFull)) {
+                return e.getKey();
+            }
+        }
+        return -1;
+    }
+
+    private static int findFirstEmptyColumns(Set<Integer> occupiedCols, int count) {
+        int col = 0;
+        while (true) {
+            boolean allEmpty = true;
+            for (int offset = 0; offset < count; offset++) {
+                if (occupiedCols.contains(col + offset)) {
+                    allEmpty = false;
+                    col = col + offset + 1;
+                    break;
+                }
+            }
+            if (allEmpty) {
+                return col;
+            }
+        }
+    }
+
+    private static void addCell(
+            Map<Integer, List<NewCellSpec>> map,
+            int row0,
+            int col0,
+            String styleIdx,
+            boolean isNumber,
+            String value
+    ) {
+        map.computeIfAbsent(row0, ignored -> new ArrayList<>())
+                .add(new NewCellSpec(col0, styleIdx, isNumber, value));
+    }
+
+    private static String resolveCellText(String type, String raw, List<String> sharedStrings) {
+        if (raw == null || raw.isEmpty()) {
+            return "";
+        }
+        if ("s".equals(type)) {
+            try {
+                int idx = Integer.parseInt(raw.trim());
+                return idx >= 0 && idx < sharedStrings.size() ? sharedStrings.get(idx) : "";
+            } catch (NumberFormatException ex) {
+                return "";
+            }
+        }
+        return raw;
+    }
+
+    private static boolean needsSpacePreserve(String text) {
+        return text.startsWith(" ") || text.endsWith(" ") || text.contains("\n") || text.contains("\r") || text.contains("\t");
+    }
+
+    private static int parseColIndex(String cellRef) {
+        int col = 0;
+        for (int i = 0; i < cellRef.length(); i++) {
+            char ch = cellRef.charAt(i);
+            if (ch >= 'A' && ch <= 'Z') {
+                col = col * 26 + (ch - 'A' + 1);
+            } else if (ch >= 'a' && ch <= 'z') {
+                col = col * 26 + (ch - 'a' + 1);
+            } else {
+                break;
+            }
+        }
+        return col - 1;
+    }
+
+    private static int parseRowIndex(String cellRef) {
+        int i = 0;
+        while (i < cellRef.length() && Character.isLetter(cellRef.charAt(i))) {
+            i++;
+        }
+        return Integer.parseInt(cellRef.substring(i)) - 1;
+    }
+
+    private static MergeRect parseMergeRef(String ref) {
+        if (ref == null || !ref.contains(":")) {
+            return null;
+        }
+        String[] parts = ref.split(":");
+        if (parts.length != 2) {
+            return null;
+        }
+        return new MergeRect(
+                parseRowIndex(parts[0]), parseColIndex(parts[0]),
+                parseRowIndex(parts[1]), parseColIndex(parts[1])
+        );
+    }
+
+    public static String colIndexToLetters(int colIdx) {
+        StringBuilder sb = new StringBuilder();
+        int n = colIdx + 1;
+        while (n > 0) {
+            int rem = (n - 1) % 26;
+            sb.append((char) ('A' + rem));
+            n = (n - 1) / 26;
+        }
+        return sb.reverse().toString();
+    }
+
+    private static int parseIntAttr(XMLStreamReader r, String name, int fallback) {
+        String val = r.getAttributeValue(null, name);
+        if (val == null || val.isBlank()) {
+            return fallback;
+        }
+        try {
+            return Integer.parseInt(val.trim());
+        } catch (NumberFormatException ex) {
+            return fallback;
+        }
+    }
+
+    private static boolean matchesAny(String norm, List<String> aliases) {
+        for (String a : aliases) {
+            if (norm.equals(a)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static String normalizeHeader(String raw) {
+        if (raw == null || raw.isBlank()) {
+            return "";
+        }
+        return raw.replace('\u2026', ' ')
+                .replaceAll("\\s+", " ")
+                .trim()
+                .toLowerCase(Locale.ROOT);
+    }
+
+    private static String normalizeKey(String raw) {
+        return raw == null ? "" : raw.trim().toUpperCase(Locale.ROOT);
+    }
+
+    private static boolean isSummaryFooterRow(String username) {
+        if (username == null) {
+            return false;
+        }
+        return SUMMARY_MARKERS.contains(username.trim().toUpperCase(Locale.ROOT));
+    }
+
+    private static Integer tryParseInt(String raw) {
+        if (raw == null || raw.isBlank()) {
+            return null;
+        }
+        try {
+            return Integer.parseInt(raw.trim());
+        } catch (NumberFormatException ex) {
+            return null;
+        }
+    }
+
+    private static List<ContestSelection> resolveOrderedContests(String platform, FetchTaskStatus task) {
+        if (task.contests() != null && !task.contests().isEmpty()) {
+            List<ContestSelection> copy = new ArrayList<>(task.contests());
+            copy.sort(Comparator.comparingLong(ContestSelection::startTimeSeconds)
+                    .thenComparing(c -> c.contestDate() != null ? c.contestDate() : "")
+                    .thenComparing(ContestSelection::displayTitle, String.CASE_INSENSITIVE_ORDER));
+            return copy;
+        }
+        String fallbackCode = task.contestId() > 0 ? String.valueOf(task.contestId()) : "";
+        String fallbackName = task.contestName() != null && !task.contestName().isBlank()
+                ? task.contestName().trim()
+                : "Contest";
+        return List.of(new ContestSelection(
+                platform, fallbackCode, fallbackName, task.contestDate() != null ? task.contestDate() : "",
+                0L, 0L, "", ""
+        ));
+    }
+
+    private static List<ContestStudentResult> resolveContestResults(FetchTaskStatus task, String contestKey) {
+        if (task.resultsByContest() != null && !task.resultsByContest().isEmpty()) {
+            List<ContestStudentResult> keyed = task.resultsByContest().get(contestKey);
+            if (keyed != null) {
+                return keyed;
+            }
+            if (task.contests() != null && task.contests().size() == 1) {
+                return task.resultsByContest().values().iterator().next();
+            }
+        }
+        return task.results() != null ? task.results() : List.of();
+    }
+
+    private static Map<String, ContestStudentResult> indexResultsByRegNo(List<ContestStudentResult> results) {
+        Map<String, ContestStudentResult> byRegNo = new HashMap<>();
+        if (results != null) {
+            for (ContestStudentResult res : results) {
+                byRegNo.put(normalizeKey(res.registerNumber()), res);
+            }
+        }
+        return byRegNo;
+    }
+
+    private static ContestHeaderSpec formatContestHeaders(String contestDate, String contestName) {
+        String rawDate = contestDate != null ? contestDate.trim() : "";
+        String ddMmYyyy = formatDdMmYyyy(rawDate);
+        String dotDate = formatDotDate(rawDate);
+        String baseName = contestName != null && !contestName.isBlank() ? contestName.trim() : "Contest";
+
+        String prefix = ddMmYyyy.isEmpty() ? "" : ddMmYyyy + " ";
+        String fullLabel = prefix + baseName;
+        String fullAttended = fullLabel + " - Attended";
+        String fullSolved = fullLabel + " - Solved";
+
+        int maxNameLen = Math.max(8, MAX_HEADER_LENGTH - prefix.length() - " - Attended".length());
+        boolean truncated = baseName.length() > maxNameLen;
+        String shortName = truncated
+                ? baseName.substring(0, Math.max(1, maxNameLen - 1)).trim() + "…"
+                : baseName;
+
+        String shortLabel = prefix + shortName;
+        String attended = shortLabel + " - Attended";
+        String solved = shortLabel + " - Solved";
+
+        String topLabel = ddMmYyyy.isEmpty() ? shortName : "DATE: " + ddMmYyyy + "\n" + shortName;
+        String fullTopLabel = ddMmYyyy.isEmpty() ? baseName : "DATE: " + ddMmYyyy + "\n" + baseName;
+        String legacyDotTopLabel = dotDate.isEmpty() ? "" : "DATE: " + dotDate + "\n" + baseName;
+        return new ContestHeaderSpec(
+                fullLabel, attended, solved, fullAttended, fullSolved,
+                topLabel, fullTopLabel, legacyDotTopLabel, truncated, baseName
+        );
+    }
+
+    private static String formatDotDate(String isoDate) {
+        if (isoDate.isEmpty()) {
+            return "";
+        }
+        try {
+            return LocalDate.parse(isoDate).format(DOT_DATE_FORMAT);
+        } catch (DateTimeParseException ex) {
+            return isoDate;
+        }
+    }
+
+    private static String formatDdMmYyyy(String isoDate) {
+        if (isoDate == null || isoDate.isBlank()) {
+            return "";
+        }
+        String trimmed = isoDate.trim();
+        try {
+            return LocalDate.parse(trimmed).format(DD_MM_YYYY_FORMAT);
+        } catch (DateTimeParseException ex) {
+            return trimmed;
+        }
+    }
+}

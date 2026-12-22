@@ -32,11 +32,14 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.stereotype.Service;
 
+import java.io.BufferedOutputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
+import java.io.OutputStream;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
 import java.time.LocalDate;
 import java.time.format.DateTimeFormatter;
 import java.time.format.DateTimeParseException;
@@ -113,8 +116,11 @@ public class ExcelWriterService {
             List<PlatformTaskPair> pairs
     ) {
         List<DuplicateHeaderInfo> duplicates = new ArrayList<>();
+        long heapBeforeOpen = heapUsedMb();
         try (OPCPackage pkg = OPCPackage.open(inputFile.toFile(), PackageAccess.READ);
              XSSFWorkbook workbook = new XSSFWorkbook(pkg)) {
+            log.info("Excel header check opened: heapBeforeOpen={} MB, heapAfterOpen={} MB",
+                    heapBeforeOpen, heapUsedMb());
             DataFormatter formatter = new DataFormatter();
             for (PlatformTaskPair pair : pairs) {
                 FetchTaskStatus task = pair.task();
@@ -157,6 +163,8 @@ public class ExcelWriterService {
             log.warn("Could not inspect workbook headers ({}); falling back to appending new columns", ex.getMessage());
             return List.of();
         }
+        log.info("Excel header check closed: duplicates={}, heapAfterClose={} MB",
+                duplicates.size(), heapUsedMb());
         return duplicates;
     }
 
@@ -184,6 +192,18 @@ public class ExcelWriterService {
     }
 
     /**
+     * File-backed workbook write outcome so the controller can stream the response
+     * after the workbook has been completely closed and released from heap.
+     */
+    public record FileWriteOutcome(Path tempFile, long contentLength, List<String> skippedContests) {
+    }
+
+    private static long heapUsedMb() {
+        Runtime rt = Runtime.getRuntime();
+        return (rt.totalMemory() - rt.freeMemory()) / (1024L * 1024L);
+    }
+
+    /**
      * Writes one or more platform tasks into their respective sheets in a single workbook.
      */
     public WriteOutcome writeMultipleTasksWithReport(
@@ -191,25 +211,91 @@ public class ExcelWriterService {
             List<PlatformTaskPair> pairs,
             String duplicateAction
     ) throws IOException {
+        FileWriteOutcome fileOutcome = writeMultipleTasksToFile(inputFile, pairs, duplicateAction);
+        try {
+            byte[] bytes = Files.readAllBytes(fileOutcome.tempFile());
+            return new WriteOutcome(bytes, fileOutcome.skippedContests());
+        } finally {
+            Files.deleteIfExists(fileOutcome.tempFile());
+        }
+    }
+
+    /**
+     * Single-pass write: copies inputFile to a temp working file, opens it ONCE in READ_WRITE mode
+     * (never mutating inputFile), performs the duplicate-header check and result writes in the same
+     * pass, writes the updated .xlsx to an output temp file, and closes/releases the workbook in
+     * try-with-resources before returning so the HTTP response streams with zero workbook heap held.
+     */
+    public FileWriteOutcome writeMultipleTasksToFile(
+            Path inputFile,
+            List<PlatformTaskPair> pairs,
+            String duplicateAction
+    ) throws IOException {
         boolean overwriteDuplicates = "overwrite".equalsIgnoreCase(duplicateAction);
         List<String> skippedContests = new ArrayList<>();
+        Path workingCopy = Files.createTempFile("cptracker-work-", ".xlsx");
+        Path outputFile = Files.createTempFile("cptracker-out-", ".xlsx");
+        boolean success = false;
 
-        try (OPCPackage pkg = OPCPackage.open(inputFile.toFile(), PackageAccess.READ);
+        try {
+            Files.copy(inputFile, workingCopy, StandardCopyOption.REPLACE_EXISTING);
+            long heapBeforeOpen = heapUsedMb();
+            log.info("Excel write start: inputSize={} KB, platforms={}, heapBeforeOpen={} MB",
+                    Files.size(inputFile) / 1024L, pairs.size(), heapBeforeOpen);
+
+            writeWorkbookInSinglePass(workingCopy, outputFile, pairs, overwriteDuplicates, skippedContests);
+
+            long outputSize = Files.size(outputFile);
+            log.info("Excel write complete (workbook closed & released): outputSize={} KB, skipped={}, heapAfterClose={} MB",
+                    outputSize / 1024L, skippedContests.size(), heapUsedMb());
+            success = true;
+            return new FileWriteOutcome(outputFile, outputSize, List.copyOf(skippedContests));
+        } catch (IOException ex) {
+            throw ex;
+        } catch (Exception ex) {
+            throw new IOException("Failed to open or write workbook: " + ex.getMessage(), ex);
+        } finally {
+            try {
+                Files.deleteIfExists(workingCopy);
+            } catch (IOException ignored) {
+                log.debug("Could not delete temp working copy");
+            }
+            if (!success) {
+                try {
+                    Files.deleteIfExists(outputFile);
+                } catch (IOException ignored) {
+                    log.debug("Could not delete incomplete temp output file");
+                }
+            }
+        }
+    }
+
+    /**
+     * Kept in a separate method so OPCPackage and XSSFWorkbook local references leave the stack
+     * frame immediately on return, before the controller begins streaming the HTTP response.
+     */
+    private void writeWorkbookInSinglePass(
+            Path workingCopy,
+            Path outputFile,
+            List<PlatformTaskPair> pairs,
+            boolean overwriteDuplicates,
+            List<String> skippedContests
+    ) throws Exception {
+        try (OPCPackage pkg = OPCPackage.open(workingCopy.toFile(), PackageAccess.READ_WRITE);
              XSSFWorkbook workbook = new XSSFWorkbook(pkg);
-             ByteArrayOutputStream out = new ByteArrayOutputStream()) {
+             OutputStream out = new BufferedOutputStream(Files.newOutputStream(outputFile))) {
 
+            log.info("Excel workbook opened: heapAfterOpen={} MB", heapUsedMb());
             DataFormatter formatter = new DataFormatter();
             for (PlatformTaskPair pair : pairs) {
                 writeSingleTaskIntoWorkbook(
                         workbook, pair.platform(), pair.task(), formatter, overwriteDuplicates, skippedContests
                 );
             }
+            log.info("Excel cells written (header check + write same pass): heapBeforeSerialize={} MB", heapUsedMb());
             workbook.write(out);
-            return new WriteOutcome(out.toByteArray(), List.copyOf(skippedContests));
-        } catch (IOException ex) {
-            throw ex;
-        } catch (Exception ex) {
-            throw new IOException("Failed to open or write workbook: " + ex.getMessage(), ex);
+            out.flush();
+            log.info("Excel workbook serialized to temp file: heapAfterSerialize={} MB", heapUsedMb());
         }
     }
 

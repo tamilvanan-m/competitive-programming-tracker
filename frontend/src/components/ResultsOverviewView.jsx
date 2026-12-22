@@ -189,6 +189,13 @@ export function ResultsOverviewView({
         : isContest && activeTab
           ? Boolean(contestDownloadingByPlatform[activeTab])
           : false;
+  const anyDownloading =
+    allDownloading ||
+    checkingDuplicates ||
+    dateDownloading ||
+    rangeDownloading ||
+    rankingDownloading ||
+    Object.values(contestDownloadingByPlatform).some(Boolean);
   const singleDownloaded = Boolean(singleTask?.taskId && downloadedTaskIds[singleTask.taskId]);
   const anyPlatformRunning = isContest && platformsWithResults.some((p) => Boolean(contestRunningByPlatform[p]));
   const allPlatformsDownloaded =
@@ -208,7 +215,7 @@ export function ResultsOverviewView({
     const headers = isContest
       ? ["Register Number", "Student Name", "Username", "Attended", "Problems Solved", "Status", "Note"]
       : ["Register Number", "Student Name", "Username", "Problems Solved", "Status", "Note"];
-    const csvRows = (activeRows || []).map((r) =>
+    const csvRows = (singleRows || []).map((r) =>
       isContest
         ? [r.registerNumber, r.studentName, r.handle || "", r.attended || "", r.problemsSolved || "", r.statusType || "", r.note || ""]
         : [r.registerNumber, r.studentName, r.handle || "", r.problemsSolved || "", r.statusType || "", r.note || ""]
@@ -287,10 +294,8 @@ export function ResultsOverviewView({
             type="button"
             disabled={
               tempDeleted ||
-              checkingDuplicates ||
-              (isContest && platformsWithResults.length > 1
-                ? anyPlatformRunning || allDownloading
-                : singleRunning || singleDownloading)
+              anyDownloading ||
+              (isContest && platformsWithResults.length > 1 ? anyPlatformRunning : singleRunning)
             }
             onClick={handlePrimaryDownload}
             className="cp-btn-primary py-2 text-xs min-h-[40px]"
@@ -396,7 +401,7 @@ export function ResultsOverviewView({
                 Retry
               </button>
             ) : null}
-            {activeRows && activeRows.length > 0 ? (
+            {singleRows && singleRows.length > 0 ? (
               <button
                 type="button"
                 onClick={handleExportCsvFallback}
@@ -510,7 +515,7 @@ export function ResultsOverviewView({
                 </div>
                 <button
                   type="button"
-                  disabled={tempDeleted || dling || checkingDuplicates || Boolean(contestRunningByPlatform[platform])}
+                  disabled={tempDeleted || anyDownloading || Boolean(contestRunningByPlatform[platform])}
                   onClick={() => onDownloadContestPlatform(platform)}
                   className="cp-btn-secondary w-full py-1.5 text-xs"
                 >

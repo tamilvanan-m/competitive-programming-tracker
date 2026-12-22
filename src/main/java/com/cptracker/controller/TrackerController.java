@@ -886,9 +886,16 @@ public class TrackerController {
                 log.warn("Streaming patcher declined sheet ({}); fallback check: availableHeap={} MB, jobRunning={}",
                         ex.getMessage(), availableHeapMb, jobRunning);
                 if (availableHeapMb < MIN_POI_FALLBACK_FREE_HEAP_MB || jobRunning) {
+                    String reasonMsg;
+                    if (jobRunning && availableHeapMb < MIN_POI_FALLBACK_FREE_HEAP_MB) {
+                        reasonMsg = "A fetch is still running and free server memory is low — please wait until the fetch finishes and try again.";
+                    } else if (jobRunning) {
+                        reasonMsg = "Please wait until the running fetch finishes and try again.";
+                    } else {
+                        reasonMsg = "Not enough free server memory right now — please try again in a moment.";
+                    }
                     return apiError(HttpStatus.UNPROCESSABLE_ENTITY, "CANNOT_WRITE_SAFELY",
-                            "Cannot write this sheet safely right now (" + ex.getMessage()
-                                    + "). Please try again when no fetch is running.");
+                            "Cannot write this sheet safely right now (" + ex.getMessage() + "). " + reasonMsg);
                 }
             } catch (IOException ex) {
                 deleteQuietly(outputFile);

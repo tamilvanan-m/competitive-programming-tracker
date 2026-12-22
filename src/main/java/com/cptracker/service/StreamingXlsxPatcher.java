@@ -159,6 +159,7 @@ public class StreamingXlsxPatcher {
             boolean hasExistingCols,
             boolean hasExistingMergeCells,
             boolean hasFormulas,
+            MergeRect autoFilterRef,
             List<int[]> existingColRanges,
             Map<Integer, List<NewCellSpec>> newCellsByRow0,
             List<MergeRect> newMerges,
@@ -170,7 +171,7 @@ public class StreamingXlsxPatcher {
     private static class ScanState {
         boolean hasProtection = false;
         boolean hasTableParts = false;
-        boolean hasAutoFilter = false;
+        MergeRect autoFilterRef = null;
         boolean hasFormulas = false;
         boolean hasCols = false;
         boolean hasMergeCells = false;
@@ -343,7 +344,13 @@ public class StreamingXlsxPatcher {
                     switch (local) {
                         case "sheetProtection" -> state.hasProtection = true;
                         case "tableParts" -> state.hasTableParts = true;
-                        case "autoFilter" -> state.hasAutoFilter = true;
+                        case "autoFilter" -> {
+                            String afRef = r.getAttributeValue(null, "ref");
+                            MergeRect parsedAf = parseMergeRef(afRef);
+                            if (parsedAf != null) {
+                                state.autoFilterRef = parsedAf;
+                            }
+                        }
                         case "cols" -> state.hasCols = true;
                         case "mergeCells" -> state.hasMergeCells = true;
                         case "col" -> {
@@ -476,9 +483,6 @@ public class StreamingXlsxPatcher {
         }
         if (state.hasTableParts) {
             throw new UnsupportedSheetException("Sheet '" + sheetName + "' contains an Excel table.");
-        }
-        if (state.hasAutoFilter) {
-            throw new UnsupportedSheetException("Sheet '" + sheetName + "' contains an autoFilter range.");
         }
 
         // Detect header row + reg/name/user columns
@@ -692,10 +696,22 @@ public class StreamingXlsxPatcher {
                 state.noStyle
         );
 
+        MergeRect extendedAutoFilter = null;
+        if (state.autoFilterRef != null) {
+            int afLastCol = Math.max(state.autoFilterRef.lastCol(), maxFinalCol);
+            extendedAutoFilter = new MergeRect(
+                    state.autoFilterRef.firstRow(),
+                    state.autoFilterRef.firstCol(),
+                    state.autoFilterRef.lastRow(),
+                    afLastCol
+            );
+        }
+
         return new SheetPlan(
                 platform, sheetName, entryPath, headerRowIdx, regIdx, nameIdx, userIdx,
                 state.maxCol0, state.maxRow0, firstWrittenCol, addedCols,
                 maxFinalCol, maxFinalRow, state.hasCols, state.hasMergeCells, state.hasFormulas,
+                extendedAutoFilter,
                 state.existingColRanges, newCellsByRow0, newMerges, newWidthCols, detail
         );
     }
@@ -763,6 +779,8 @@ public class StreamingXlsxPatcher {
                         int existingCount = parseIntAttr(r, "count", 0);
                         int newCount = existingCount + plan.newMerges().size();
                         writeStartElementWithAttrs(r, w, Map.of("count", String.valueOf(newCount)));
+                    } else if ("autoFilter".equals(local) && plan.autoFilterRef() != null) {
+                        writeStartElementWithAttrs(r, w, Map.of("ref", plan.autoFilterRef().toRef()));
                     } else {
                         writeStartElementWithAttrs(r, w, Map.of());
                     }

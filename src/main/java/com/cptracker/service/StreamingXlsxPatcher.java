@@ -114,9 +114,37 @@ public class StreamingXlsxPatcher {
     private record NewCellSpec(int colIdx, String styleIdx, boolean isNumber, String value) {
     }
 
-    private record MergeRect(int firstRow, int firstCol, int lastRow, int lastCol) {
-        String toRef() {
-            return colIndexToLetters(firstCol) + (firstRow + 1) + ":" + colIndexToLetters(lastCol) + (lastRow + 1);
+    public record CellRef(int row0, int col0, boolean absCol, boolean absRow) {
+        public String toRef() {
+            return (absCol ? "$" : "") + colIndexToLetters(col0) + (absRow ? "$" : "") + (row0 + 1);
+        }
+    }
+
+    public record MergeRect(
+            int firstRow,
+            int firstCol,
+            int lastRow,
+            int lastCol,
+            boolean absFirstCol,
+            boolean absFirstRow,
+            boolean absLastCol,
+            boolean absLastRow
+    ) {
+        public MergeRect(int firstRow, int firstCol, int lastRow, int lastCol) {
+            this(firstRow, firstCol, lastRow, lastCol, false, false, false, false);
+        }
+
+        public String toRef() {
+            String start = (absFirstCol ? "$" : "") + colIndexToLetters(firstCol)
+                    + (absFirstRow ? "$" : "") + (firstRow + 1);
+            String end = (absLastCol ? "$" : "") + colIndexToLetters(lastCol)
+                    + (absLastRow ? "$" : "") + (lastRow + 1);
+            return start + ":" + end;
+        }
+
+        public MergeRect withLastCol(int newLastCol) {
+            return new MergeRect(firstRow, firstCol, lastRow, newLastCol,
+                    absFirstCol, absFirstRow, absLastCol, absLastRow);
         }
 
         boolean coversCol(int col) {
@@ -699,12 +727,7 @@ public class StreamingXlsxPatcher {
         MergeRect extendedAutoFilter = null;
         if (state.autoFilterRef != null) {
             int afLastCol = Math.max(state.autoFilterRef.lastCol(), maxFinalCol);
-            extendedAutoFilter = new MergeRect(
-                    state.autoFilterRef.firstRow(),
-                    state.autoFilterRef.firstCol(),
-                    state.autoFilterRef.lastRow(),
-                    afLastCol
-            );
+            extendedAutoFilter = state.autoFilterRef.withLastCol(afLastCol);
         }
 
         return new SheetPlan(
@@ -1200,41 +1223,116 @@ public class StreamingXlsxPatcher {
         return text.startsWith(" ") || text.endsWith(" ") || text.contains("\n") || text.contains("\r") || text.contains("\t");
     }
 
-    private static int parseColIndex(String cellRef) {
+    /**
+     * Shared parser for single Excel cell references (supports relative and absolute forms
+     * such as C2, $C$2, $C2, C$2). Returns null if invalid.
+     */
+    public static CellRef parseCellRef(String raw) {
+        if (raw == null) {
+            return null;
+        }
+        String s = raw.trim();
+        if (s.isEmpty()) {
+            return null;
+        }
+        int i = 0;
+        boolean absCol = false;
+        if (i < s.length() && s.charAt(i) == '$') {
+            absCol = true;
+            i++;
+        }
         int col = 0;
-        for (int i = 0; i < cellRef.length(); i++) {
-            char ch = cellRef.charAt(i);
+        int colStart = i;
+        while (i < s.length()) {
+            char ch = s.charAt(i);
             if (ch >= 'A' && ch <= 'Z') {
                 col = col * 26 + (ch - 'A' + 1);
+                i++;
             } else if (ch >= 'a' && ch <= 'z') {
                 col = col * 26 + (ch - 'a' + 1);
+                i++;
             } else {
                 break;
             }
         }
-        return col - 1;
-    }
-
-    private static int parseRowIndex(String cellRef) {
-        int i = 0;
-        while (i < cellRef.length() && Character.isLetter(cellRef.charAt(i))) {
-            i++;
-        }
-        return Integer.parseInt(cellRef.substring(i)) - 1;
-    }
-
-    private static MergeRect parseMergeRef(String ref) {
-        if (ref == null || !ref.contains(":")) {
+        if (i == colStart) {
             return null;
         }
-        String[] parts = ref.split(":");
-        if (parts.length != 2) {
+        boolean absRow = false;
+        if (i < s.length() && s.charAt(i) == '$') {
+            absRow = true;
+            i++;
+        }
+        if (i >= s.length()) {
+            return null;
+        }
+        int rowStart = i;
+        while (i < s.length() && s.charAt(i) >= '0' && s.charAt(i) <= '9') {
+            i++;
+        }
+        if (i == rowStart || i != s.length()) {
+            return null;
+        }
+        try {
+            int row1 = Integer.parseInt(s.substring(rowStart));
+            if (row1 <= 0) {
+                return null;
+            }
+            return new CellRef(row1 - 1, col - 1, absCol, absRow);
+        } catch (NumberFormatException ex) {
+            return null;
+        }
+    }
+
+    /**
+     * Shared parser for Excel single-cell or range references (C2, $C$2, A1:D5, $A$1:$D$67).
+     * Preserves $ anchor flags so rewriting keeps original absolute markers intact.
+     */
+    public static MergeRect parseRangeRef(String raw) {
+        if (raw == null) {
+            return null;
+        }
+        String s = raw.trim();
+        if (s.isEmpty()) {
+            return null;
+        }
+        int colon = s.indexOf(':');
+        if (colon < 0) {
+            CellRef single = parseCellRef(s);
+            if (single == null) {
+                return null;
+            }
+            return new MergeRect(
+                    single.row0(), single.col0(), single.row0(), single.col0(),
+                    single.absCol(), single.absRow(), single.absCol(), single.absRow()
+            );
+        }
+        if (s.indexOf(':', colon + 1) >= 0) {
+            return null;
+        }
+        CellRef start = parseCellRef(s.substring(0, colon));
+        CellRef end = parseCellRef(s.substring(colon + 1));
+        if (start == null || end == null) {
             return null;
         }
         return new MergeRect(
-                parseRowIndex(parts[0]), parseColIndex(parts[0]),
-                parseRowIndex(parts[1]), parseColIndex(parts[1])
+                start.row0(), start.col0(), end.row0(), end.col0(),
+                start.absCol(), start.absRow(), end.absCol(), end.absRow()
         );
+    }
+
+    private static int parseColIndex(String cellRef) {
+        CellRef ref = parseCellRef(cellRef);
+        return ref != null ? ref.col0() : -1;
+    }
+
+    private static int parseRowIndex(String cellRef) {
+        CellRef ref = parseCellRef(cellRef);
+        return ref != null ? ref.row0() : -1;
+    }
+
+    private static MergeRect parseMergeRef(String ref) {
+        return parseRangeRef(ref);
     }
 
     public static String colIndexToLetters(int colIdx) {

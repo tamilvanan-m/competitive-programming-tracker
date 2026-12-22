@@ -24,6 +24,7 @@ import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.time.Instant;
 import java.time.LocalDate;
+import java.time.LocalDateTime;
 import java.time.OffsetDateTime;
 import java.time.ZoneId;
 import java.time.ZonedDateTime;
@@ -31,10 +32,12 @@ import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
@@ -70,8 +73,22 @@ public class CodeChefClient {
 
     private static final int CONTEST_PAGE_SIZE = 20;
     private static final int MAX_CONTEST_PAGES = 15;
+    private static final int MAX_RECENT_PAGES = 3;
     private static final int MAX_BLOCK_RETRIES = 3;
     private static final long MAX_HONORED_RETRY_AFTER_MS = 120_000L;
+    private static final long RECENT_UNCERTAIN_MARGIN_SECONDS = 3_600L;
+    private static final long RECENT_PRIMARY_WINDOW_SECONDS = 7L * 86_400L;
+
+    private static final DateTimeFormatter RECENT_TIME_FORMAT =
+            DateTimeFormatter.ofPattern("hh:mm a dd/MM/yy", Locale.ENGLISH);
+    private static final Pattern TR_PATTERN = Pattern.compile("<tr[^>]*>(.*?)</tr>", Pattern.DOTALL | Pattern.CASE_INSENSITIVE);
+    private static final Pattern TITLE_ATTR_PATTERN = Pattern.compile("title=['\"]([^'\"]*)['\"]", Pattern.CASE_INSENSITIVE);
+    private static final Pattern HREF_PROBLEM_PATTERN = Pattern.compile("href=['\"]/([^/'\"]+)/problems/([^/'\"?#]+)['\"]", Pattern.CASE_INSENSITIVE);
+    private static final Pattern SCORE_PATTERN = Pattern.compile("\\((\\d+(?:\\.\\d+)?)\\)");
+    private static final Pattern RELATIVE_TIME_PATTERN = Pattern.compile(
+            "^(\\d+|a|an)\\s+(second|minute|hour|day|week|month|year)s?\\s+ago$",
+            Pattern.CASE_INSENSITIVE
+    );
 
     private final TrackerProperties properties;
     private final ObjectMapper objectMapper;
@@ -225,11 +242,65 @@ public class CodeChefClient {
         }
 
         try {
+            long nowEpoch = Instant.now().getEpochSecond();
+            List<ContestSelection> needsProfileFallback = new ArrayList<>();
+            List<ContestSelection> recentEligible = new ArrayList<>();
+
+            for (ContestSelection c : contests) {
+                boolean hasWindow = c.startTimeSeconds() > 0 && c.endTimeSeconds() >= c.startTimeSeconds();
+                boolean isRecent = hasWindow && nowEpoch <= c.endTimeSeconds() + RECENT_PRIMARY_WINDOW_SECONDS;
+                if (isRecent && !session.isRecentActivityBlocked()) {
+                    recentEligible.add(c);
+                } else {
+                    needsProfileFallback.add(c);
+                }
+            }
+
+            if (!recentEligible.isEmpty()) {
+                long earliestStart = recentEligible.stream()
+                        .mapToLong(ContestSelection::startTimeSeconds)
+                        .min()
+                        .orElse(0L);
+                RecentActivityFetch recent = fetchRecentActivity(handle, earliestStart, nowEpoch, session);
+                if (recent.invalidUser()) {
+                    for (ContestSelection c : contests) {
+                        out.put(c.contestKey(), ContestStudentResult.error(
+                                registerNumber, studentName, handle,
+                                CellStatus.INVALID_USER, hintFor(CellStatus.INVALID_USER),
+                                "Username not found on CodeChef"
+                        ));
+                    }
+                    return out;
+                }
+                if (recent.blocked()) {
+                    // Stop using /recent/user for the rest of this run; fall back to profile-page method below.
+                    session.markRecentActivityBlocked();
+                    for (ContestSelection c : recentEligible) {
+                        needsProfileFallback.add(c);
+                    }
+                } else {
+                    for (ContestSelection c : recentEligible) {
+                        ContestStudentResult evaluated = evaluateContestFromRecentActivity(
+                                c, recent, registerNumber, studentName, handle, session
+                        );
+                        if (evaluated != null) {
+                            out.put(c.contestKey(), evaluated);
+                        } else {
+                            needsProfileFallback.add(c);
+                        }
+                    }
+                }
+            }
+
+            if (needsProfileFallback.isEmpty()) {
+                return out;
+            }
+
             ProfileFetchOutcome fetch = fetchProfileHtml(handle, session);
             ProfileFetchResult page = fetch.result();
             if (!page.found()) {
                 logStudentTiming(handle, fetch, 0L);
-                for (ContestSelection c : contests) {
+                for (ContestSelection c : needsProfileFallback) {
                     out.put(c.contestKey(), ContestStudentResult.error(
                             registerNumber, studentName, handle,
                             page.statusType(), hintFor(page.statusType()), page.errorReason()
@@ -245,7 +316,7 @@ public class CodeChefClient {
             logStudentTiming(handle, fetch, parseMs);
 
             if (!profile.validProfile()) {
-                for (ContestSelection c : contests) {
+                for (ContestSelection c : needsProfileFallback) {
                     out.put(c.contestKey(), ContestStudentResult.error(
                             registerNumber, studentName, handle,
                             CellStatus.INCOMPLETE, "Incomplete profile data", "Incomplete profile data from CodeChef"
@@ -254,8 +325,7 @@ public class CodeChefClient {
                 return out;
             }
 
-            long nowEpoch = Instant.now().getEpochSecond();
-            for (ContestSelection c : contests) {
+            for (ContestSelection c : needsProfileFallback) {
                 String code = c.contestCode() != null ? c.contestCode() : "";
                 String name = c.displayTitle();
                 boolean inRatingHistory = matchesContestInRatings(profile.ratingEntries(), code, name);
@@ -575,6 +645,308 @@ public class CodeChefClient {
             throw ex;
         } catch (Exception ex) {
             throw new IllegalStateException("Could not reach CodeChef to load contests. Please try again shortly.");
+        }
+    }
+
+    private RecentActivityFetch fetchRecentActivity(
+            String handle,
+            long earliestContestStartEpoch,
+            long fetchNowEpoch,
+            RunSession session
+    ) throws IOException, InterruptedException {
+        List<RecentSubmission> collected = new ArrayList<>();
+        boolean reachedOlderThanStart = false;
+        boolean reachedEndOfHistory = false;
+        String encoded = URLEncoder.encode(handle, StandardCharsets.UTF_8);
+
+        for (int page = 0; page < MAX_RECENT_PAGES; page++) {
+            String url = baseUrl() + "/recent/user?page=" + page + "&user_handle=" + encoded;
+            DecodedResponse response = sendGetWithRetry(url, "application/json", session);
+            int status = response.statusCode();
+            String body = response.body() != null ? response.body() : "";
+
+            if (status == 404) {
+                return new RecentActivityFetch(List.of(), false, false, false, true);
+            }
+            if (status == 403 || status == 429 || isBotChallenge(body)) {
+                return new RecentActivityFetch(List.of(), false, false, true, false);
+            }
+            if (status >= 400) {
+                return new RecentActivityFetch(collected, false, false, false, false);
+            }
+
+            JsonNode root;
+            try {
+                root = objectMapper.readTree(body);
+            } catch (Exception ex) {
+                return new RecentActivityFetch(collected, false, false, false, false);
+            }
+
+            int maxPage = root.path("max_page").asInt(0);
+            String html = root.path("content").asText("");
+            List<RecentSubmission> pageRows = parseRecentActivityHtml(html, fetchNowEpoch);
+            if (pageRows.isEmpty()) {
+                reachedEndOfHistory = true;
+                break;
+            }
+
+            for (RecentSubmission sub : pageRows) {
+                collected.add(sub);
+                if (sub.epochSeconds() > 0 && sub.epochSeconds() < earliestContestStartEpoch
+                        && !(sub.isRelative() && Math.abs(sub.epochSeconds() - earliestContestStartEpoch) <= RECENT_UNCERTAIN_MARGIN_SECONDS)) {
+                    reachedOlderThanStart = true;
+                }
+            }
+
+            if (reachedOlderThanStart || page + 1 >= maxPage) {
+                if (page + 1 >= maxPage) {
+                    reachedEndOfHistory = true;
+                }
+                break;
+            }
+        }
+
+        return new RecentActivityFetch(collected, reachedOlderThanStart, reachedEndOfHistory, false, false);
+    }
+
+    private List<RecentSubmission> parseRecentActivityHtml(String html, long fetchNowEpoch) {
+        List<RecentSubmission> out = new ArrayList<>();
+        if (html == null || html.isBlank()) {
+            return out;
+        }
+        Matcher trMatcher = TR_PATTERN.matcher(html);
+        boolean firstRow = true;
+        while (trMatcher.find()) {
+            String rowHtml = trMatcher.group(1);
+            if (firstRow && rowHtml.toLowerCase(Locale.ROOT).contains("<th")) {
+                firstRow = false;
+                continue;
+            }
+            firstRow = false;
+
+            String contestSlug = "";
+            String problemCode = "";
+            Matcher hrefMatcher = HREF_PROBLEM_PATTERN.matcher(rowHtml);
+            if (hrefMatcher.find()) {
+                contestSlug = hrefMatcher.group(1).trim().toUpperCase(Locale.ROOT);
+                problemCode = hrefMatcher.group(2).trim().toUpperCase(Locale.ROOT);
+            }
+
+            List<String> titles = new ArrayList<>();
+            Matcher titleMatcher = TITLE_ATTR_PATTERN.matcher(rowHtml);
+            while (titleMatcher.find()) {
+                String t = titleMatcher.group(1).trim();
+                if (!t.isEmpty()) {
+                    titles.add(t);
+                }
+            }
+
+            long epochSeconds = 0L;
+            boolean isRelative = false;
+            boolean accepted = false;
+            Double score = null;
+            boolean foundVerdict = false;
+
+            for (String title : titles) {
+                String lower = title.toLowerCase(Locale.ROOT);
+                if (epochSeconds <= 0) {
+                    ParsedRecentTime parsed = parseRecentTimestamp(title, fetchNowEpoch);
+                    if (parsed != null) {
+                        epochSeconds = parsed.epochSeconds();
+                        isRelative = parsed.isRelative();
+                        continue;
+                    }
+                }
+                Matcher scoreMatcher = SCORE_PATTERN.matcher(title);
+                if (score == null && scoreMatcher.matches()) {
+                    try {
+                        score = Double.parseDouble(scoreMatcher.group(1));
+                    } catch (NumberFormatException ignored) {
+                        score = null;
+                    }
+                    continue;
+                }
+                if (!foundVerdict && (lower.equals("accepted") || lower.contains("accepted")
+                        || lower.contains("wrong answer") || lower.contains("time limit")
+                        || lower.contains("runtime error") || lower.contains("compilation error")
+                        || lower.contains("memory limit") || lower.contains("partial"))) {
+                    foundVerdict = true;
+                    accepted = lower.equals("accepted") || (lower.contains("accepted") && !lower.contains("partial"));
+                }
+            }
+
+            if (problemCode.isEmpty() && titles.size() >= 2) {
+                problemCode = titles.get(1).trim().toUpperCase(Locale.ROOT);
+            }
+            if (!problemCode.isEmpty() && epochSeconds > 0) {
+                out.add(new RecentSubmission(epochSeconds, isRelative, contestSlug, problemCode, accepted, score));
+            }
+        }
+        return out;
+    }
+
+    private ParsedRecentTime parseRecentTimestamp(String raw, long fetchNowEpoch) {
+        if (raw == null || raw.isBlank()) {
+            return null;
+        }
+        String trimmed = raw.trim();
+        try {
+            LocalDateTime ldt = LocalDateTime.parse(trimmed.toUpperCase(Locale.ROOT), RECENT_TIME_FORMAT);
+            return new ParsedRecentTime(ldt.atZone(IST).toEpochSecond(), false);
+        } catch (Exception ignored) {
+            // Try relative time below.
+        }
+        String lower = trimmed.toLowerCase(Locale.ROOT);
+        if ("just now".equals(lower)) {
+            return new ParsedRecentTime(fetchNowEpoch, true);
+        }
+        if ("yesterday".equals(lower)) {
+            return new ParsedRecentTime(fetchNowEpoch - 86_400L, true);
+        }
+        Matcher rel = RELATIVE_TIME_PATTERN.matcher(lower);
+        if (rel.matches()) {
+            String amountStr = rel.group(1);
+            long amount = ("a".equals(amountStr) || "an".equals(amountStr)) ? 1L : Long.parseLong(amountStr);
+            long unitSec = switch (rel.group(2)) {
+                case "second" -> 1L;
+                case "minute" -> 60L;
+                case "hour" -> 3_600L;
+                case "day" -> 86_400L;
+                case "week" -> 7L * 86_400L;
+                case "month" -> 30L * 86_400L;
+                case "year" -> 365L * 86_400L;
+                default -> 0L;
+            };
+            if (unitSec > 0) {
+                return new ParsedRecentTime(fetchNowEpoch - (amount * unitSec), true);
+            }
+        }
+        return null;
+    }
+
+    private ContestStudentResult evaluateContestFromRecentActivity(
+            ContestSelection contest,
+            RecentActivityFetch recent,
+            String registerNumber,
+            String studentName,
+            String handle,
+            RunSession session
+    ) {
+        long start = contest.startTimeSeconds();
+        long end = contest.endTimeSeconds();
+        String baseCode = contest.contestCode() == null ? "" : contest.contestCode().trim().toUpperCase(Locale.ROOT);
+
+        boolean anyUncertainBoundary = false;
+        boolean anySubmissionInWindow = false;
+        Set<String> solvedProblems = new HashSet<>();
+
+        for (RecentSubmission sub : recent.submissions()) {
+            long ts = sub.epochSeconds();
+            if (sub.isRelative() && (Math.abs(ts - start) <= RECENT_UNCERTAIN_MARGIN_SECONDS
+                    || Math.abs(ts - end) <= RECENT_UNCERTAIN_MARGIN_SECONDS)) {
+                anyUncertainBoundary = true;
+                continue;
+            }
+            // Window rule: strictly inside [contest start, contest end] IST; upsolving never counts.
+            if (ts < start || ts > end) {
+                continue;
+            }
+
+            boolean matchesSlug = !baseCode.isEmpty() && matchesContestCodeWithDivision(sub.contestSlug(), baseCode);
+            Set<String> problemCodes = Set.of();
+            if (matchesSlug) {
+                problemCodes = loadContestProblemCodes(sub.contestSlug(), session);
+            } else if (!baseCode.isEmpty()) {
+                problemCodes = loadContestProblemCodes(baseCode, session);
+            }
+
+            boolean matchesContest = matchesSlug
+                    ? (problemCodes.isEmpty() || problemCodes.contains(sub.problemCode()))
+                    : (!problemCodes.isEmpty() && problemCodes.contains(sub.problemCode()));
+
+            if (!matchesContest) {
+                continue;
+            }
+
+            anySubmissionInWindow = true;
+            boolean fullAccepted = sub.accepted() && (sub.score() == null || sub.score() >= 100.0);
+            if (fullAccepted) {
+                solvedProblems.add(sub.problemCode());
+            }
+        }
+
+        if (anyUncertainBoundary) {
+            return null;
+        }
+        if (anySubmissionInWindow) {
+            return new ContestStudentResult(
+                    registerNumber, studentName, handle,
+                    "Yes", String.valueOf(solvedProblems.size()),
+                    "From CodeChef recent activity"
+            );
+        }
+
+        boolean coveredContestStart = recent.reachedEndOfHistory()
+                || recent.submissions().stream().anyMatch(s ->
+                s.epochSeconds() > 0 && s.epochSeconds() < start
+                        && !(s.isRelative() && Math.abs(s.epochSeconds() - start) <= RECENT_UNCERTAIN_MARGIN_SECONDS));
+
+        if (coveredContestStart) {
+            return new ContestStudentResult(
+                    registerNumber, studentName, handle,
+                    "No", "NA",
+                    "From CodeChef recent activity"
+            );
+        }
+
+        // Page cap hit before reaching contest start — fall back to profile method (never mark "No").
+        return null;
+    }
+
+    private boolean matchesContestCodeWithDivision(String slug, String baseCode) {
+        if (slug == null || slug.isEmpty() || baseCode == null || baseCode.isEmpty()) {
+            return false;
+        }
+        if (slug.equals(baseCode)) {
+            return true;
+        }
+        if (slug.startsWith(baseCode) && slug.length() == baseCode.length() + 1) {
+            char suffix = slug.charAt(slug.length() - 1);
+            return suffix == 'A' || suffix == 'B' || suffix == 'C' || suffix == 'D';
+        }
+        return false;
+    }
+
+    private Set<String> loadContestProblemCodes(String contestCode, RunSession session) {
+        String key = contestCode.trim().toUpperCase(Locale.ROOT);
+        Set<String> cached = session.getCachedProblemCodes(key);
+        if (cached != null) {
+            return cached;
+        }
+        try {
+            String url = baseUrl() + "/api/contests/" + URLEncoder.encode(key, StandardCharsets.UTF_8);
+            DecodedResponse response = sendGetWithRetry(url, "application/json", session);
+            if (response.statusCode() != 200 || response.body() == null || response.body().isBlank()) {
+                session.putCachedProblemCodes(key, Set.of());
+                return Set.of();
+            }
+            JsonNode root = objectMapper.readTree(response.body());
+            JsonNode problems = root.path("problems");
+            if (!problems.isObject() || problems.isEmpty()) {
+                session.putCachedProblemCodes(key, Set.of());
+                return Set.of();
+            }
+            Set<String> codes = new HashSet<>();
+            problems.fieldNames().forEachRemaining(name -> codes.add(name.trim().toUpperCase(Locale.ROOT)));
+            Set<String> immutable = Set.copyOf(codes);
+            session.putCachedProblemCodes(key, immutable);
+            return immutable;
+        } catch (InterruptedException ex) {
+            Thread.currentThread().interrupt();
+            return Set.of();
+        } catch (Exception ignored) {
+            session.putCachedProblemCodes(key, Set.of());
+            return Set.of();
         }
     }
 
@@ -952,8 +1324,10 @@ public class CodeChefClient {
     public static final class RunSession {
         private final AdaptivePacer pacer;
         private final Map<String, ProfileFetchResult> profileCache;
+        private final Map<String, Set<String>> problemCodesCache = new HashMap<>();
         private final int circuitBreakerLimit;
         private final long startedAtMs = System.currentTimeMillis();
+        private volatile boolean recentActivityBlocked = false;
 
         private final AtomicLong totalWaitMs = new AtomicLong();
         private final AtomicLong totalNetworkMs = new AtomicLong();
@@ -996,6 +1370,26 @@ public class CodeChefClient {
             synchronized (profileCache) {
                 profileCache.put(lowerKey, result);
             }
+        }
+
+        Set<String> getCachedProblemCodes(String upperContestCode) {
+            synchronized (problemCodesCache) {
+                return problemCodesCache.get(upperContestCode);
+            }
+        }
+
+        void putCachedProblemCodes(String upperContestCode, Set<String> codes) {
+            synchronized (problemCodesCache) {
+                problemCodesCache.put(upperContestCode, codes);
+            }
+        }
+
+        boolean isRecentActivityBlocked() {
+            return recentActivityBlocked;
+        }
+
+        void markRecentActivityBlocked() {
+            this.recentActivityBlocked = true;
         }
 
         void recordWaitMs(long ms) {
@@ -1144,6 +1538,28 @@ public class CodeChefClient {
             Integer totalSolved,
             List<RatingEntry> ratingEntries,
             Map<String, Integer> solvedByContest
+    ) {
+    }
+
+    private record RecentSubmission(
+            long epochSeconds,
+            boolean isRelative,
+            String contestSlug,
+            String problemCode,
+            boolean accepted,
+            Double score
+    ) {
+    }
+
+    private record ParsedRecentTime(long epochSeconds, boolean isRelative) {
+    }
+
+    private record RecentActivityFetch(
+            List<RecentSubmission> submissions,
+            boolean reachedOlderThanStart,
+            boolean reachedEndOfHistory,
+            boolean blocked,
+            boolean invalidUser
     ) {
     }
 }

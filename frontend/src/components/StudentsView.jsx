@@ -125,7 +125,7 @@ export function StudentsView({
             ) : (
               <div className="space-y-1">
                 <p className="text-sm font-semibold text-ink">Drop your .xlsx workbook here, or click to browse</p>
-                <p className="text-xs text-ink-muted">Strict OOXML .xlsx only &middot; 5 uploads/min &middot; Auto-deleted on download or after 15 min</p>
+                <p className="text-xs text-ink-muted">Strict OOXML .xlsx only &middot; 5 uploads/min &middot; Auto-deleted after 2 hours of inactivity or on demand</p>
               </div>
             )}
 

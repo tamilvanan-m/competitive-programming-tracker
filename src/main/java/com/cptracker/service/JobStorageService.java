@@ -95,6 +95,27 @@ public class JobStorageService {
     }
 
     /**
+     * Returns the count of currently stored temporary job folders without exposing any job IDs or student data.
+     */
+    public int countActiveJobs() {
+        if (!Files.isDirectory(baseTempDir)) {
+            return 0;
+        }
+        try (Stream<Path> entries = Files.list(baseTempDir)) {
+            return (int) entries
+                    .filter(Files::isDirectory)
+                    .filter(path -> VALID_JOB_ID.matcher(path.getFileName().toString()).matches())
+                    .count();
+        } catch (IOException ignored) {
+            return 0;
+        }
+    }
+
+    public int getJobTtlMinutes() {
+        return jobTtlMinutes;
+    }
+
+    /**
      * Runs every 5 minutes to delete abandoned upload folders older than the TTL.
      */
     @Scheduled(fixedDelay = 300_000)

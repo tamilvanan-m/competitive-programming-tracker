@@ -169,8 +169,9 @@ export function RequiredFormatModal({ open, onClose, triggerRef }) {
                 <strong className="text-ink">Upload rate limit:</strong> 5 uploads per minute per IP.
               </li>
               <li>
-                <strong className="text-ink">Privacy:</strong> Temporary upload files are deleted immediately after
-                download, or automatically after 15 minutes.
+                <strong className="text-ink">Privacy:</strong> Temporary upload files are kept for up to 2 hours after
+                your last activity so downloads can be repeated, then auto-deleted — or click &quot;Delete my data now&quot;
+                anytime.
               </li>
             </ul>
           </section>

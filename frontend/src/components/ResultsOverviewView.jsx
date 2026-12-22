@@ -8,7 +8,9 @@ import {
   Download,
   RefreshCw,
   Search,
+  Trash2,
 } from "lucide-react";
+import { exportRowsToCsv } from "../api";
 import { classifyRowFilter, formatDdMmYyyy, getContestSelectionKey, getRetryableCount, handleTabKeyDown } from "../constants";
 import { RankingResultsSection } from "./RankingResultsSection";
 import { PlatformBadge, PlatformDot, ScoreBar, StatusChip } from "./StatusChip";
@@ -66,6 +68,7 @@ export function ResultsOverviewView({
   onDownloadDate,
   onDownloadRange,
   onBackToProgress,
+  onClearSession,
 }) {
   const [filter, setFilter] = useState("all");
   const [search, setSearch] = useState("");
@@ -200,6 +203,19 @@ export function ResultsOverviewView({
     else if (isContest && activeTab) onDownloadContestPlatform(activeTab);
   }
 
+  function handleExportCsvFallback() {
+    const label = (isContest ? activeTab || "results" : resultsMode || "results").toLowerCase();
+    const headers = isContest
+      ? ["Register Number", "Student Name", "Username", "Attended", "Problems Solved", "Status", "Note"]
+      : ["Register Number", "Student Name", "Username", "Problems Solved", "Status", "Note"];
+    const csvRows = (activeRows || []).map((r) =>
+      isContest
+        ? [r.registerNumber, r.studentName, r.handle || "", r.attended || "", r.problemsSolved || "", r.statusType || "", r.note || ""]
+        : [r.registerNumber, r.studentName, r.handle || "", r.problemsSolved || "", r.statusType || "", r.note || ""]
+    );
+    exportRowsToCsv(headers, csvRows, `cp_tracker_${label}_results.csv`);
+  }
+
   function handleSingleRetry() {
     if (resultsMode === "particular-date") onRetryDate();
     else if (resultsMode === "date-range") onRetryRange();
@@ -273,8 +289,8 @@ export function ResultsOverviewView({
               tempDeleted ||
               checkingDuplicates ||
               (isContest && platformsWithResults.length > 1
-                ? anyPlatformRunning || allDownloading || allPlatformsDownloaded
-                : singleRunning || singleDownloading || singleDownloaded)
+                ? anyPlatformRunning || allDownloading
+                : singleRunning || singleDownloading)
             }
             onClick={handlePrimaryDownload}
             className="cp-btn-primary py-2 text-xs min-h-[40px]"
@@ -287,12 +303,12 @@ export function ResultsOverviewView({
                   ? allDownloading
                     ? "Preparing .xlsx..."
                     : allPlatformsDownloaded
-                      ? "Downloaded & Deleted"
+                      ? "Download All Again"
                       : "Download All Platforms .xlsx"
                   : singleDownloading
                     ? "Preparing .xlsx..."
                     : singleDownloaded
-                      ? "Downloaded"
+                      ? "Download Again"
                       : isContest
                         ? `Download ${activeTab || "Platform"} .xlsx`
                         : "Download Updated .xlsx"}
@@ -364,28 +380,74 @@ export function ResultsOverviewView({
       {error ? (
         <div
           role="alert"
-          className="flex items-start gap-2.5 rounded-xl border border-error/30 bg-error-container px-4 py-3 text-sm text-on-error-container"
+          className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3 rounded-xl border border-error/30 bg-error-container px-4 py-3 text-sm text-on-error-container"
         >
-          <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" aria-hidden="true" />
-          <span>{error}</span>
+          <div className="flex items-start gap-2.5 min-w-0">
+            <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" aria-hidden="true" />
+            <span className="break-words">{error}</span>
+          </div>
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
+            {!tempDeleted ? (
+              <button
+                type="button"
+                onClick={handlePrimaryDownload}
+                className="rounded-lg border border-error/40 bg-card px-2.5 py-1 text-xs font-semibold text-on-error-container hover:bg-surface-low"
+              >
+                Retry
+              </button>
+            ) : null}
+            {activeRows && activeRows.length > 0 ? (
+              <button
+                type="button"
+                onClick={handleExportCsvFallback}
+                className="rounded-lg border border-outline-variant bg-card px-2.5 py-1 text-xs font-semibold text-ink hover:bg-surface-low"
+              >
+                Export CSV backup
+              </button>
+            ) : null}
+          </div>
         </div>
       ) : null}
 
       {anyDownloaded ? (
-        <div className="flex items-start gap-2.5 rounded-xl border border-success/30 bg-success-container px-4 py-3 text-sm text-on-success-container">
-          <CheckCircle2 className="mt-0.5 h-4 w-4 shrink-0" aria-hidden="true" />
-          <span>
-            Updated workbook downloaded and temporary upload folder deleted from the server. Re-upload the downloaded{" "}
-            <code className="font-mono text-xs">.xlsx</code> to append another column.
-          </span>
+        <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-success/30 bg-success-container px-4 py-3 text-sm text-on-success-container">
+          <div className="flex items-start gap-2.5 min-w-0">
+            <CheckCircle2 className="mt-0.5 h-4 w-4 shrink-0" aria-hidden="true" />
+            <span>
+              Workbook downloaded. Your uploaded file stays available for up to 2 hours after last activity so you can
+              download again or grab other platforms.
+            </span>
+          </div>
+          {onClearSession && activeJobId ? (
+            <button
+              type="button"
+              onClick={onClearSession}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-success/40 bg-card px-2.5 py-1 text-xs font-semibold text-ink hover:bg-surface-low shrink-0"
+            >
+              <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+              <span>Delete my data now</span>
+            </button>
+          ) : null}
         </div>
       ) : (
-        <div className="flex items-center gap-2 rounded-xl border border-outline-variant bg-surface-low px-4 py-2.5 text-xs text-ink-muted">
-          <AlertTriangle className="h-3.5 w-3.5 shrink-0 text-warning" aria-hidden="true" />
-          <span>
-            Downloading an Excel workbook appends results into the first empty columns and immediately deletes the
-            server&apos;s temporary upload folder.
-          </span>
+        <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-outline-variant bg-surface-low px-4 py-2.5 text-xs text-ink-muted">
+          <div className="flex items-center gap-2 min-w-0">
+            <AlertTriangle className="h-3.5 w-3.5 shrink-0 text-warning" aria-hidden="true" />
+            <span>
+              Downloads append results into the first empty columns and can be repeated for up to 2 hours after your last
+              activity before auto-deletion.
+            </span>
+          </div>
+          {onClearSession && activeJobId ? (
+            <button
+              type="button"
+              onClick={onClearSession}
+              className="inline-flex items-center gap-1 rounded-lg border border-outline-variant bg-card px-2.5 py-1 text-xs font-semibold text-ink hover:bg-surface-high shrink-0"
+            >
+              <Trash2 className="h-3 w-3" aria-hidden="true" />
+              <span>Delete my data now</span>
+            </button>
+          ) : null}
         </div>
       )}
 
@@ -448,12 +510,12 @@ export function ResultsOverviewView({
                 </div>
                 <button
                   type="button"
-                  disabled={tempDeleted || dl || dling || checkingDuplicates || Boolean(contestRunningByPlatform[platform])}
+                  disabled={tempDeleted || dling || checkingDuplicates || Boolean(contestRunningByPlatform[platform])}
                   onClick={() => onDownloadContestPlatform(platform)}
                   className="cp-btn-secondary w-full py-1.5 text-xs"
                 >
                   <Download className="h-3.5 w-3.5" aria-hidden="true" />
-                  <span>{dling ? "Preparing..." : dl ? "Downloaded" : `Download ${platform} .xlsx`}</span>
+                  <span>{dling ? "Preparing..." : dl ? `Download ${platform} Again` : `Download ${platform} .xlsx`}</span>
                 </button>
               </div>
             );

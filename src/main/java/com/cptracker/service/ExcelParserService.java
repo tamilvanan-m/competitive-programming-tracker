@@ -3,6 +3,9 @@ package com.cptracker.service;
 import com.cptracker.config.TrackerProperties;
 import com.cptracker.model.ParseResult;
 import com.cptracker.model.UnifiedStudent;
+import org.apache.poi.openxml4j.exceptions.InvalidFormatException;
+import org.apache.poi.openxml4j.opc.OPCPackage;
+import org.apache.poi.openxml4j.opc.PackageAccess;
 import org.apache.poi.ss.usermodel.Cell;
 import org.apache.poi.ss.usermodel.DataFormatter;
 import org.apache.poi.ss.usermodel.Row;
@@ -61,8 +64,8 @@ public class ExcelParserService {
 
         validateXlsxFile(originalFilename, filePath);
 
-        try (InputStream is = Files.newInputStream(filePath);
-             XSSFWorkbook workbook = new XSSFWorkbook(is)) {
+        try (OPCPackage pkg = OPCPackage.open(filePath.toFile(), PackageAccess.READ);
+             XSSFWorkbook workbook = new XSSFWorkbook(pkg)) {
 
             DataFormatter formatter = new DataFormatter();
             Map<String, PlatformSheetSource> matchedSources = resolveSelectedSources(workbook, selectedPlatforms, formatter);

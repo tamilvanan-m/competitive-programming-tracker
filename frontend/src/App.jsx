@@ -754,7 +754,9 @@ export default function App() {
       if (result.skippedContests.length > 0) {
         setDownloadNotice(`Skipped existing column(s): ${result.skippedContests.join(", ")}`);
       }
-      handleTempDeleted();
+      if (result.jobDeleted) {
+        handleTempDeleted();
+      }
     } catch (err) {
       setContestError(err.message);
     } finally {
@@ -1350,6 +1352,7 @@ export default function App() {
               resultsMode={resultsMode}
               preview={preview}
               activeJobId={activeJobId}
+              onClearSession={handleClearSession}
               activePlatforms={activeParsedPlatforms}
               contestTasks={contestTasks}
               contestRunningByPlatform={contestRunningByPlatform}

@@ -6,6 +6,8 @@ import com.cptracker.model.FetchTaskStatus;
 import com.cptracker.model.RankingResult;
 import com.cptracker.model.RankingRow;
 import com.cptracker.service.RankingService;
+import org.apache.poi.openxml4j.opc.OPCPackage;
+import org.apache.poi.openxml4j.opc.PackageAccess;
 import org.apache.poi.ss.usermodel.BorderStyle;
 import org.apache.poi.ss.usermodel.Cell;
 import org.apache.poi.ss.usermodel.CellStyle;
@@ -26,6 +28,8 @@ import org.apache.poi.xssf.usermodel.DefaultIndexedColorMap;
 import org.apache.poi.xssf.usermodel.XSSFCellStyle;
 import org.apache.poi.xssf.usermodel.XSSFColor;
 import org.apache.poi.xssf.usermodel.XSSFWorkbook;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.stereotype.Service;
 
 import java.io.ByteArrayOutputStream;
@@ -48,6 +52,8 @@ import java.util.Map;
  */
 @Service
 public class ExcelWriterService {
+
+    private static final Logger log = LoggerFactory.getLogger(ExcelWriterService.class);
 
     private static final String DEFAULT_FONT_NAME = "Bookman Old Style";
     private static final short DEFAULT_FONT_SIZE = 11;
@@ -99,14 +105,16 @@ public class ExcelWriterService {
 
     /**
      * Detects duplicate contest headers across one or more platform tasks against the same workbook.
+     * Tolerant: reads only the header rows, handles merged/empty cells, and falls back to an empty list
+     * if a sheet header cannot be read so downloads are never blocked.
      */
     public List<DuplicateHeaderInfo> findDuplicateContestsAcrossTasks(
             Path inputFile,
             List<PlatformTaskPair> pairs
-    ) throws IOException {
+    ) {
         List<DuplicateHeaderInfo> duplicates = new ArrayList<>();
-        try (InputStream is = Files.newInputStream(inputFile);
-             XSSFWorkbook workbook = new XSSFWorkbook(is)) {
+        try (OPCPackage pkg = OPCPackage.open(inputFile.toFile(), PackageAccess.READ);
+             XSSFWorkbook workbook = new XSSFWorkbook(pkg)) {
             DataFormatter formatter = new DataFormatter();
             for (PlatformTaskPair pair : pairs) {
                 FetchTaskStatus task = pair.task();
@@ -117,29 +125,37 @@ public class ExcelWriterService {
                 if (contests.isEmpty()) {
                     continue;
                 }
-                ExcelParserService.PlatformSheetSource source = excelParserService.resolvePlatformSource(
-                        workbook, pair.platform(), formatter
-                );
-                if (source.fromGeneralSheet()) {
-                    continue;
-                }
-                Sheet sheet = source.sheet();
-                int headerRowIdx = source.header().rowIndex();
-                for (ContestSelection contest : contests) {
-                    ContestHeaderSpec spec = formatContestHeaders(contest.contestDate(), contest.displayTitle());
-                    int existingCol = findExistingContestColumn(sheet, headerRowIdx, spec, formatter);
-                    if (existingCol >= 0) {
-                        duplicates.add(new DuplicateHeaderInfo(
-                                pair.platform(),
-                                contest.contestKey(),
-                                contest.displayTitle(),
-                                spec.fullAttended(),
-                                spec.fullSolved(),
-                                existingCol
-                        ));
+                try {
+                    ExcelParserService.PlatformSheetSource source = excelParserService.resolvePlatformSource(
+                            workbook, pair.platform(), formatter
+                    );
+                    if (source.fromGeneralSheet()) {
+                        continue;
                     }
+                    Sheet sheet = source.sheet();
+                    int headerRowIdx = source.header().rowIndex();
+                    for (ContestSelection contest : contests) {
+                        ContestHeaderSpec spec = formatContestHeaders(contest.contestDate(), contest.displayTitle());
+                        int existingCol = findExistingContestColumn(sheet, headerRowIdx, spec, formatter);
+                        if (existingCol >= 0) {
+                            duplicates.add(new DuplicateHeaderInfo(
+                                    pair.platform(),
+                                    contest.contestKey(),
+                                    contest.displayTitle(),
+                                    spec.fullAttended(),
+                                    spec.fullSolved(),
+                                    existingCol
+                            ));
+                        }
+                    }
+                } catch (Exception ex) {
+                    log.warn("Header check skipped for platform {} ({}); falling back to appending new columns",
+                            pair.platform(), ex.getMessage());
                 }
             }
+        } catch (Exception ex) {
+            log.warn("Could not inspect workbook headers ({}); falling back to appending new columns", ex.getMessage());
+            return List.of();
         }
         return duplicates;
     }
@@ -178,8 +194,8 @@ public class ExcelWriterService {
         boolean overwriteDuplicates = "overwrite".equalsIgnoreCase(duplicateAction);
         List<String> skippedContests = new ArrayList<>();
 
-        try (InputStream is = Files.newInputStream(inputFile);
-             XSSFWorkbook workbook = new XSSFWorkbook(is);
+        try (OPCPackage pkg = OPCPackage.open(inputFile.toFile(), PackageAccess.READ);
+             XSSFWorkbook workbook = new XSSFWorkbook(pkg);
              ByteArrayOutputStream out = new ByteArrayOutputStream()) {
 
             DataFormatter formatter = new DataFormatter();
@@ -190,6 +206,10 @@ public class ExcelWriterService {
             }
             workbook.write(out);
             return new WriteOutcome(out.toByteArray(), List.copyOf(skippedContests));
+        } catch (IOException ex) {
+            throw ex;
+        } catch (Exception ex) {
+            throw new IOException("Failed to open or write workbook: " + ex.getMessage(), ex);
         }
     }
 
@@ -726,7 +746,7 @@ public class ExcelWriterService {
         String normLegacyDot = normalizeHeader(spec.legacyDotTopLabel());
 
         for (int c = 0; c < row.getLastCellNum(); c++) {
-            String cellText = normalizeHeader(excelParserService.readCell(row, c, formatter));
+            String cellText = normalizeHeader(readHeaderCellWithMergedFallback(sheet, rowIdx, c, formatter));
             if (cellText.isEmpty()) {
                 continue;
             }
@@ -741,6 +761,29 @@ public class ExcelWriterService {
             }
         }
         return -1;
+    }
+
+    private String readHeaderCellWithMergedFallback(Sheet sheet, int rowIdx, int colIdx, DataFormatter formatter) {
+        try {
+            Row row = sheet.getRow(rowIdx);
+            if (row != null) {
+                String direct = excelParserService.readCell(row, colIdx, formatter);
+                if (direct != null && !direct.isEmpty()) {
+                    return direct;
+                }
+            }
+            for (CellRangeAddress region : sheet.getMergedRegions()) {
+                if (region.isInRange(rowIdx, colIdx)) {
+                    Row firstRow = sheet.getRow(region.getFirstRow());
+                    if (firstRow != null) {
+                        return excelParserService.readCell(firstRow, region.getFirstColumn(), formatter);
+                    }
+                }
+            }
+        } catch (Exception ignored) {
+            return "";
+        }
+        return "";
     }
 
     private String normalizeHeader(String raw) {

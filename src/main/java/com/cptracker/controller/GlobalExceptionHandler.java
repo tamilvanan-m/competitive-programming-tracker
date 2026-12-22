@@ -14,7 +14,9 @@ import org.springframework.web.multipart.MaxUploadSizeExceededException;
 import org.springframework.web.multipart.support.MissingServletRequestPartException;
 
 import java.io.IOException;
+import java.util.LinkedHashMap;
 import java.util.Map;
+import java.util.UUID;
 
 /**
  * Converts validation, file-size, malformed-request, and I/O errors into clean JSON messages.
@@ -30,16 +32,36 @@ public class GlobalExceptionHandler {
         this.properties = properties;
     }
 
+    private ResponseEntity<Map<String, Object>> errorResponse(HttpStatus status, String code, String message, String requestId) {
+        Map<String, Object> body = new LinkedHashMap<>();
+        body.put("status", status.value());
+        body.put("code", code);
+        body.put("error", message);
+        body.put("message", message);
+        body.put("requestId", requestId);
+        return ResponseEntity.status(status).body(body);
+    }
+
+    private String newRequestId() {
+        return UUID.randomUUID().toString().substring(0, 8);
+    }
+
     @ExceptionHandler(ExcelValidationException.class)
-    public ResponseEntity<Map<String, String>> handleValidation(ExcelValidationException ex) {
-        return ResponseEntity.badRequest().body(Map.of("error", ex.getMessage()));
+    public ResponseEntity<Map<String, Object>> handleValidation(ExcelValidationException ex) {
+        String reqId = newRequestId();
+        return errorResponse(HttpStatus.BAD_REQUEST, "VALIDATION_ERROR", ex.getMessage(), reqId);
     }
 
     @ExceptionHandler(MaxUploadSizeExceededException.class)
-    public ResponseEntity<Map<String, String>> handleMaxSize(MaxUploadSizeExceededException ex) {
+    public ResponseEntity<Map<String, Object>> handleMaxSize(MaxUploadSizeExceededException ex) {
+        String reqId = newRequestId();
         long maxMb = properties.getMaxFileSizeBytes() / (1024L * 1024L);
-        return ResponseEntity.status(HttpStatus.PAYLOAD_TOO_LARGE)
-                .body(Map.of("error", "File is too large. Maximum allowed size is " + maxMb + " MB."));
+        return errorResponse(
+                HttpStatus.PAYLOAD_TOO_LARGE,
+                "FILE_TOO_LARGE",
+                "File is too large. Maximum allowed size is " + maxMb + " MB.",
+                reqId
+        );
     }
 
     @ExceptionHandler({
@@ -47,22 +69,44 @@ public class GlobalExceptionHandler {
             MissingServletRequestPartException.class,
             MissingServletRequestParameterException.class
     })
-    public ResponseEntity<Map<String, String>> handleBadRequest(Exception ex) {
-        return ResponseEntity.badRequest()
-                .body(Map.of("error", "Invalid or incomplete request parameters."));
+    public ResponseEntity<Map<String, Object>> handleBadRequest(Exception ex) {
+        String reqId = newRequestId();
+        return errorResponse(HttpStatus.BAD_REQUEST, "BAD_REQUEST", "Invalid or incomplete request parameters.", reqId);
     }
 
     @ExceptionHandler(IOException.class)
-    public ResponseEntity<Map<String, String>> handleIoError(IOException ex) {
-        log.warn("Workbook I/O error: {}", ex.getMessage());
-        return ResponseEntity.status(HttpStatus.INTERNAL_SERVER_ERROR)
-                .body(Map.of("error", "Could not process the temporary workbook file. Please try uploading again."));
+    public ResponseEntity<Map<String, Object>> handleIoError(IOException ex) {
+        String reqId = newRequestId();
+        log.warn("Workbook I/O error [requestId={}]: {}", reqId, ex.getMessage(), ex);
+        return errorResponse(
+                HttpStatus.INTERNAL_SERVER_ERROR,
+                "WORKBOOK_IO_ERROR",
+                "Could not read or write the temporary workbook file. Please try again or re-upload.",
+                reqId
+        );
+    }
+
+    @ExceptionHandler(OutOfMemoryError.class)
+    public ResponseEntity<Map<String, Object>> handleOom(OutOfMemoryError ex) {
+        String reqId = newRequestId();
+        log.error("Server ran low on memory [requestId={}]", reqId, ex);
+        return errorResponse(
+                HttpStatus.SERVICE_UNAVAILABLE,
+                "SERVER_BUSY",
+                "The server is busy right now. Please wait a few seconds and try again.",
+                reqId
+        );
     }
 
     @ExceptionHandler(Exception.class)
-    public ResponseEntity<Map<String, String>> handleUnexpected(Exception ex) {
-        log.error("Unhandled server error", ex);
-        return ResponseEntity.status(HttpStatus.INTERNAL_SERVER_ERROR)
-                .body(Map.of("error", "Unexpected server error. Please try again."));
+    public ResponseEntity<Map<String, Object>> handleUnexpected(Exception ex) {
+        String reqId = newRequestId();
+        log.error("Unhandled server error [requestId={}]", reqId, ex);
+        return errorResponse(
+                HttpStatus.INTERNAL_SERVER_ERROR,
+                "INTERNAL_ERROR",
+                "Unexpected server error. Please try again.",
+                reqId
+        );
     }
 }

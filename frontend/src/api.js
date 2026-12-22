@@ -7,13 +7,48 @@ function isRetryableStatus(status) {
 }
 
 function buildHttpErrorMessage(status, data, fallback) {
+  const reqSuffix = data && data.requestId ? ` (Ref: ${data.requestId})` : "";
   if (data && typeof data.error === "string" && data.error.trim()) {
-    return data.error;
+    return `${data.error}${reqSuffix}`;
+  }
+  if (data && typeof data.message === "string" && data.message.trim()) {
+    return `${data.message}${reqSuffix}`;
+  }
+  if (status === 410) {
+    return "This run expired or the server restarted. Please upload and fetch again.";
   }
   if (isRetryableStatus(status)) {
     return `Server is temporarily busy or waking up (HTTP ${status}). Please try again in a few seconds.`;
   }
   return status ? `${fallback} (HTTP ${status})` : fallback;
+}
+
+async function fetchWithTimeout(url, options = {}, timeoutMs = 60_000) {
+  const controller = typeof AbortController !== "undefined" ? new AbortController() : null;
+  const timer = controller ? setTimeout(() => controller.abort(), timeoutMs) : null;
+  try {
+    return await fetch(url, controller ? { ...options, signal: controller.signal } : options);
+  } catch (err) {
+    if (err?.name === "AbortError") {
+      const timeoutErr = new Error("The request timed out after 60 seconds. Please try again.");
+      timeoutErr.isTimeout = true;
+      timeoutErr.isNetworkError = true;
+      throw timeoutErr;
+    }
+    throw err;
+  } finally {
+    if (timer) {
+      clearTimeout(timer);
+    }
+  }
+}
+
+function makeApiError(status, data, fallback) {
+  const err = new Error(buildHttpErrorMessage(status, data, fallback));
+  err.status = status;
+  err.code = data?.code || "";
+  err.requestId = data?.requestId || "";
+  return err;
 }
 
 function uploadWorkbookOnce(filePayload, fileName, selectedPlatforms, onProgress, forceFetch = false) {
@@ -220,50 +255,138 @@ export async function fetchJson(url) {
 }
 
 export async function checkDownloadDuplicates(jobId, taskId) {
-  const res = await fetch(
-    `/api/jobs/${encodeURIComponent(jobId)}/download/${encodeURIComponent(taskId)}/duplicates`
-  );
-  const data = await res.json().catch(() => ({}));
-  if (!res.ok) {
-    throw new Error(data.error || "Failed to check existing Excel headers.");
+  const url = `/api/jobs/${encodeURIComponent(jobId)}/download/${encodeURIComponent(taskId)}/duplicates`;
+  const retryDelaysMs = [1200, 2500];
+  for (let attempt = 0; attempt <= retryDelaysMs.length; attempt++) {
+    try {
+      const res = await fetchWithTimeout(url, {}, 60_000);
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        if (isRetryableStatus(res.status) && attempt < retryDelaysMs.length) {
+          await waitMs(retryDelaysMs[attempt]);
+          continue;
+        }
+        throw makeApiError(res.status, data, "Could not check existing Excel headers.");
+      }
+      return data.duplicates || [];
+    } catch (err) {
+      if ((err?.name === "TypeError" || err?.isNetworkError) && attempt < retryDelaysMs.length) {
+        await waitMs(retryDelaysMs[attempt]);
+        continue;
+      }
+      throw err;
+    }
   }
-  return data.duplicates || [];
+  return [];
 }
 
 export async function checkDownloadAllDuplicates(jobId, taskIds) {
   const qs = taskIds.map((id) => `taskIds=${encodeURIComponent(id)}`).join("&");
-  const res = await fetch(`/api/jobs/${encodeURIComponent(jobId)}/download-all/duplicates?${qs}`);
-  const data = await res.json().catch(() => ({}));
-  if (!res.ok) {
-    throw new Error(data.error || "Failed to check existing Excel headers.");
+  const url = `/api/jobs/${encodeURIComponent(jobId)}/download-all/duplicates?${qs}`;
+  const retryDelaysMs = [1200, 2500];
+  for (let attempt = 0; attempt <= retryDelaysMs.length; attempt++) {
+    try {
+      const res = await fetchWithTimeout(url, {}, 60_000);
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        if (isRetryableStatus(res.status) && attempt < retryDelaysMs.length) {
+          await waitMs(retryDelaysMs[attempt]);
+          continue;
+        }
+        throw makeApiError(res.status, data, "Could not check existing Excel headers.");
+      }
+      return data.duplicates || [];
+    } catch (err) {
+      if ((err?.name === "TypeError" || err?.isNetworkError) && attempt < retryDelaysMs.length) {
+        await waitMs(retryDelaysMs[attempt]);
+        continue;
+      }
+      throw err;
+    }
   }
-  return data.duplicates || [];
+  return [];
+}
+
+function parseDownloadFilename(disposition, fallbackName) {
+  if (!disposition) return fallbackName;
+  const utf8Match = disposition.match(/filename\*=UTF-8''([^;]+)/i);
+  if (utf8Match && utf8Match[1]) {
+    try {
+      return decodeURIComponent(utf8Match[1].trim());
+    } catch {
+      // fall through
+    }
+  }
+  const match = disposition.match(/filename="([^"]+)"/i) || disposition.match(/filename=([^;]+)/i);
+  if (match && match[1]) {
+    return match[1].trim().replace(/^"|"$/g, "");
+  }
+  return fallbackName;
 }
 
 export async function downloadBlob(url, fallbackName) {
-  const res = await fetch(url);
-  if (!res.ok) {
-    const errPayload = await res.json().catch(() => ({}));
-    throw new Error(errPayload.error || "Download failed.");
-  }
-  const blob = await res.blob();
-  const disposition = res.headers.get("Content-Disposition") || "";
-  const match = disposition.match(/filename="([^"]+)"/);
-  const downloadName = match ? match[1] : fallbackName;
-  const skippedHeader = res.headers.get("X-Skipped-Contests") || "";
-  const skippedContests = skippedHeader
-    ? skippedHeader.split(" | ").map((s) => s.trim()).filter(Boolean)
-    : [];
-  const jobDeletedHeader = res.headers.get("X-Job-Deleted");
-  const jobDeleted = jobDeletedHeader === null ? true : jobDeletedHeader !== "false";
+  const retryDelaysMs = [1500, 3000];
+  let lastError;
+  for (let attempt = 0; attempt <= retryDelaysMs.length; attempt++) {
+    try {
+      const res = await fetchWithTimeout(url, {}, 60_000);
+      if (!res.ok) {
+        const errPayload = await res.json().catch(() => ({}));
+        if (isRetryableStatus(res.status) && attempt < retryDelaysMs.length) {
+          await waitMs(retryDelaysMs[attempt]);
+          continue;
+        }
+        throw makeApiError(res.status, errPayload, "Download failed. Please try again.");
+      }
+      const blob = await res.blob();
+      const disposition = res.headers.get("Content-Disposition") || "";
+      const downloadName = parseDownloadFilename(disposition, fallbackName);
+      const skippedHeader = res.headers.get("X-Skipped-Contests") || "";
+      const skippedContests = skippedHeader
+        ? skippedHeader.split(" | ").map((s) => s.trim()).filter(Boolean)
+        : [];
+      const jobDeletedHeader = res.headers.get("X-Job-Deleted");
+      const jobDeleted = jobDeletedHeader === "true";
 
+      const blobUrl = URL.createObjectURL(blob);
+      const link = document.createElement("a");
+      link.href = blobUrl;
+      link.download = downloadName;
+      link.rel = "noopener";
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      // Delay revoking so mobile browsers finish reading the Blob into their download manager.
+      setTimeout(() => URL.revokeObjectURL(blobUrl), 5000);
+      return { downloadName, skippedContests, jobDeleted };
+    } catch (err) {
+      lastError = err;
+      if ((err?.name === "TypeError" || err?.isNetworkError) && attempt < retryDelaysMs.length) {
+        await waitMs(retryDelaysMs[attempt]);
+        continue;
+      }
+      throw err;
+    }
+  }
+  throw lastError;
+}
+
+export function exportRowsToCsv(headers, rows, filename) {
+  const escape = (val) => {
+    const s = val === null || val === undefined ? "" : String(val);
+    return /[",\n\r]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
+  };
+  const lines = [headers.map(escape).join(",")];
+  for (const row of rows) {
+    lines.push(row.map(escape).join(","));
+  }
+  const blob = new Blob([lines.join("\r\n")], { type: "text/csv;charset=utf-8;" });
   const blobUrl = URL.createObjectURL(blob);
   const link = document.createElement("a");
   link.href = blobUrl;
-  link.download = downloadName;
+  link.download = filename.endsWith(".csv") ? filename : `${filename}.csv`;
   document.body.appendChild(link);
   link.click();
   link.remove();
-  URL.revokeObjectURL(blobUrl);
-  return { downloadName, skippedContests, jobDeleted };
+  setTimeout(() => URL.revokeObjectURL(blobUrl), 5000);
 }

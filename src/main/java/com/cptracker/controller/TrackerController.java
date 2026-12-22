@@ -28,6 +28,9 @@ import jakarta.servlet.http.HttpServletRequest;
 import org.apache.poi.ss.usermodel.Row;
 import org.apache.poi.ss.usermodel.Sheet;
 import org.apache.poi.xssf.usermodel.XSSFWorkbook;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+import org.springframework.http.ContentDisposition;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.MediaType;
@@ -44,6 +47,7 @@ import org.springframework.web.multipart.MultipartFile;
 
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
 import java.time.LocalDate;
 import java.time.format.DateTimeParseException;
@@ -53,6 +57,8 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.UUID;
+import java.util.concurrent.Semaphore;
 
 /**
  * REST controller for Excel uploads, Codeforces contest lookup, background queue jobs, and progress polling.
@@ -60,6 +66,18 @@ import java.util.Set;
 @RestController
 @RequestMapping("/api")
 public class TrackerController {
+
+    private static final Logger log = LoggerFactory.getLogger(TrackerController.class);
+    private static final String EXPIRED_JOB_MESSAGE =
+            "This run expired or the server restarted. Please upload and fetch again.";
+    private static final String SERVER_BUSY_MESSAGE =
+            "The server is busy preparing another Excel file. Please wait a few seconds and try again.";
+    private static final MediaType XLSX_MEDIA_TYPE = MediaType.parseMediaType(
+            "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+    );
+
+    // Limit concurrent Apache POI workbook reads/writes to protect 512 MB containers from OOM.
+    private final Semaphore downloadSemaphore = new Semaphore(2, true);
 
     private final ExcelParserService excelParserService;
     private final ExcelWriterService excelWriterService;
@@ -539,6 +557,46 @@ public class TrackerController {
         return ResponseEntity.ok(status);
     }
 
+    private ResponseEntity<Map<String, Object>> apiError(HttpStatus status, String code, String message) {
+        String requestId = UUID.randomUUID().toString().substring(0, 8);
+        Map<String, Object> body = new LinkedHashMap<>();
+        body.put("status", status.value());
+        body.put("code", code);
+        body.put("error", message);
+        body.put("message", message);
+        body.put("requestId", requestId);
+        return ResponseEntity.status(status).body(body);
+    }
+
+    private ResponseEntity<?> validateJobAndTaskForDownload(String jobId, String taskId) {
+        Path inputFile = jobStorageService.getInputFile(jobId);
+        if (inputFile == null) {
+            log.info("Download/header check missed input file for job expired/restarted");
+            return apiError(HttpStatus.GONE, "JOB_EXPIRED", EXPIRED_JOB_MESSAGE);
+        }
+        FetchTaskStatus task = platformQueueService.getProgress(taskId);
+        if (task == null || !jobId.equals(task.jobId())) {
+            log.info("Download/header check missed task snapshot for job expired/restarted");
+            return apiError(HttpStatus.GONE, "TASK_EXPIRED", EXPIRED_JOB_MESSAGE);
+        }
+        if (!"COMPLETED".equals(task.status())) {
+            return apiError(HttpStatus.CONFLICT, "TASK_NOT_READY",
+                    "Results are not ready yet. Please wait until fetching completes.");
+        }
+        return null;
+    }
+
+    private String safeContentDisposition(String downloadName) {
+        String safeAscii = downloadName.replaceAll("[^A-Za-z0-9._-]", "_");
+        if (safeAscii.isBlank()) {
+            safeAscii = "cp_tracker_updated.xlsx";
+        }
+        return ContentDisposition.attachment()
+                .filename(safeAscii, StandardCharsets.UTF_8)
+                .build()
+                .toString();
+    }
+
     /**
      * Reports contest headers in a completed task that already exist on the uploaded workbook sheet.
      */
@@ -546,27 +604,32 @@ public class TrackerController {
     public ResponseEntity<?> checkDownloadDuplicates(
             @PathVariable String jobId,
             @PathVariable String taskId
-    ) throws IOException {
+    ) {
+        ResponseEntity<?> invalid = validateJobAndTaskForDownload(jobId, taskId);
+        if (invalid != null) {
+            return invalid;
+        }
         Path inputFile = jobStorageService.getInputFile(jobId);
-        if (inputFile == null) {
-            return ResponseEntity.status(HttpStatus.NOT_FOUND)
-                    .body(Map.of("error", "Upload session expired or already deleted. Please upload your .xlsx file again."));
-        }
         FetchTaskStatus task = platformQueueService.getProgress(taskId);
-        if (task == null || !jobId.equals(task.jobId())) {
-            return ResponseEntity.status(HttpStatus.NOT_FOUND)
-                    .body(Map.of("error", "Result task not found or expired."));
+        jobStorageService.touchJob(jobId);
+
+        if (!downloadSemaphore.tryAcquire()) {
+            return apiError(HttpStatus.SERVICE_UNAVAILABLE, "SERVER_BUSY", SERVER_BUSY_MESSAGE);
         }
-        if (!"COMPLETED".equals(task.status())) {
-            return ResponseEntity.status(HttpStatus.CONFLICT)
-                    .body(Map.of("error", "Results are not ready yet. Please wait until fetching completes."));
+        try {
+            String targetPlatform = task.platform() != null && !task.platform().isBlank()
+                    ? task.platform()
+                    : "Codeforces";
+            List<ExcelWriterService.DuplicateHeaderInfo> duplicates =
+                    excelWriterService.findDuplicateContests(inputFile, targetPlatform, task);
+            return ResponseEntity.ok(Map.of("duplicates", duplicates));
+        } catch (Exception ex) {
+            String reqId = UUID.randomUUID().toString().substring(0, 8);
+            log.warn("Header check fallback [requestId={}]: {}", reqId, ex.getMessage());
+            return ResponseEntity.ok(Map.of("duplicates", List.of(), "fallback", true));
+        } finally {
+            downloadSemaphore.release();
         }
-        String targetPlatform = task.platform() != null && !task.platform().isBlank()
-                ? task.platform()
-                : "Codeforces";
-        List<ExcelWriterService.DuplicateHeaderInfo> duplicates =
-                excelWriterService.findDuplicateContests(inputFile, targetPlatform, task);
-        return ResponseEntity.ok(Map.of("duplicates", duplicates));
     }
 
     /**
@@ -576,24 +639,35 @@ public class TrackerController {
     public ResponseEntity<?> checkDownloadAllDuplicates(
             @PathVariable String jobId,
             @RequestParam("taskIds") List<String> taskIds
-    ) throws IOException {
+    ) {
         Path inputFile = jobStorageService.getInputFile(jobId);
         if (inputFile == null) {
-            return ResponseEntity.status(HttpStatus.NOT_FOUND)
-                    .body(Map.of("error", "Upload session expired or already deleted. Please upload your .xlsx file again."));
+            return apiError(HttpStatus.GONE, "JOB_EXPIRED", EXPIRED_JOB_MESSAGE);
         }
         List<ExcelWriterService.PlatformTaskPair> pairs = resolveCompletedTaskPairs(jobId, taskIds);
         if (pairs.isEmpty()) {
-            return ResponseEntity.badRequest()
-                    .body(Map.of("error", "No completed tasks found for download."));
+            return apiError(HttpStatus.GONE, "TASK_EXPIRED", EXPIRED_JOB_MESSAGE);
         }
-        List<ExcelWriterService.DuplicateHeaderInfo> duplicates =
-                excelWriterService.findDuplicateContestsAcrossTasks(inputFile, pairs);
-        return ResponseEntity.ok(Map.of("duplicates", duplicates));
+        jobStorageService.touchJob(jobId);
+
+        if (!downloadSemaphore.tryAcquire()) {
+            return apiError(HttpStatus.SERVICE_UNAVAILABLE, "SERVER_BUSY", SERVER_BUSY_MESSAGE);
+        }
+        try {
+            List<ExcelWriterService.DuplicateHeaderInfo> duplicates =
+                    excelWriterService.findDuplicateContestsAcrossTasks(inputFile, pairs);
+            return ResponseEntity.ok(Map.of("duplicates", duplicates));
+        } catch (Exception ex) {
+            String reqId = UUID.randomUUID().toString().substring(0, 8);
+            log.warn("Multi-platform header check fallback [requestId={}]: {}", reqId, ex.getMessage());
+            return ResponseEntity.ok(Map.of("duplicates", List.of(), "fallback", true));
+        } finally {
+            downloadSemaphore.release();
+        }
     }
 
     /**
-     * Writes completed results for multiple platforms into one workbook, streams it, and deletes temp files.
+     * Writes completed results for multiple platforms into one workbook and keeps the job alive for repeatable downloads.
      */
     @GetMapping("/jobs/{jobId}/download-all")
     public ResponseEntity<?> downloadAllPlatformsExcel(
@@ -601,41 +675,50 @@ public class TrackerController {
             @RequestParam("taskIds") List<String> taskIds,
             @RequestParam(value = "duplicateAction", defaultValue = "skip") String duplicateAction,
             @RequestParam(value = "filename", required = false) String filename
-    ) throws IOException {
+    ) {
         Path inputFile = jobStorageService.getInputFile(jobId);
         if (inputFile == null) {
-            return ResponseEntity.status(HttpStatus.NOT_FOUND)
-                    .body(Map.of("error", "Upload session expired or already deleted. Please upload your .xlsx file again."));
+            return apiError(HttpStatus.GONE, "JOB_EXPIRED", EXPIRED_JOB_MESSAGE);
         }
         List<ExcelWriterService.PlatformTaskPair> pairs = resolveCompletedTaskPairs(jobId, taskIds);
         if (pairs.isEmpty()) {
-            return ResponseEntity.status(HttpStatus.CONFLICT)
-                    .body(Map.of("error", "Results are not ready yet. Please wait until fetching completes."));
+            return apiError(HttpStatus.GONE, "TASK_EXPIRED", EXPIRED_JOB_MESSAGE);
+        }
+        if (!downloadSemaphore.tryAcquire()) {
+            return apiError(HttpStatus.SERVICE_UNAVAILABLE, "SERVER_BUSY", SERVER_BUSY_MESSAGE);
         }
 
-        String action = "overwrite".equalsIgnoreCase(duplicateAction) ? "overwrite" : "skip";
-        ExcelWriterService.WriteOutcome outcome =
-                excelWriterService.writeMultipleTasksWithReport(inputFile, pairs, action);
+        try {
+            String action = "overwrite".equalsIgnoreCase(duplicateAction) ? "overwrite" : "skip";
+            ExcelWriterService.WriteOutcome outcome =
+                    excelWriterService.writeMultipleTasksWithReport(inputFile, pairs, action);
+            jobStorageService.touchJob(jobId);
 
-        jobStorageService.touchJob(jobId);
-
-        String downloadName = buildUpdatedFilename(filename, "_updated.xlsx");
-        ResponseEntity.BodyBuilder builder = ResponseEntity.ok()
-                .header(HttpHeaders.CONTENT_DISPOSITION, "attachment; filename=\"" + downloadName + "\"")
-                .header("X-Job-Deleted", "false")
-                .contentType(MediaType.parseMediaType(
-                        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
-                ));
-        if (!outcome.skippedContests().isEmpty()) {
-            builder.header("X-Skipped-Contests", String.join(" | ", outcome.skippedContests()));
-            builder.header("X-Skipped-Count", String.valueOf(outcome.skippedContests().size()));
+            String downloadName = buildUpdatedFilename(filename, "_updated.xlsx");
+            ResponseEntity.BodyBuilder builder = ResponseEntity.ok()
+                    .header(HttpHeaders.CONTENT_DISPOSITION, safeContentDisposition(downloadName))
+                    .header("X-Job-Deleted", "false")
+                    .header(HttpHeaders.CACHE_CONTROL, "no-store")
+                    .contentType(XLSX_MEDIA_TYPE);
+            if (!outcome.skippedContests().isEmpty()) {
+                builder.header("X-Skipped-Contests", String.join(" | ", outcome.skippedContests()));
+                builder.header("X-Skipped-Count", String.valueOf(outcome.skippedContests().size()));
+            }
+            return builder.body(outcome.bytes());
+        } catch (OutOfMemoryError ex) {
+            log.error("OutOfMemoryError while building multi-platform workbook", ex);
+            return apiError(HttpStatus.SERVICE_UNAVAILABLE, "SERVER_BUSY", SERVER_BUSY_MESSAGE);
+        } catch (IOException ex) {
+            log.error("IOException while building multi-platform workbook: {}", ex.getMessage(), ex);
+            return apiError(HttpStatus.INTERNAL_SERVER_ERROR, "WORKBOOK_WRITE_ERROR",
+                    "Could not prepare the Excel file right now. Please try again.");
+        } finally {
+            downloadSemaphore.release();
         }
-        return builder.body(outcome.bytes());
     }
 
     /**
-     * Writes completed results to the first empty column(s), streams the updated .xlsx, and cleans up temp files.
-     * For multi-platform runs, sibling platforms remain downloadable until the last platform is downloaded.
+     * Writes completed results to the first empty column(s) and keeps the job alive for repeatable downloads.
      */
     @GetMapping("/jobs/{jobId}/download/{taskId}")
     public ResponseEntity<?> downloadUpdatedExcel(
@@ -643,44 +726,47 @@ public class TrackerController {
             @PathVariable String taskId,
             @RequestParam(value = "duplicateAction", defaultValue = "skip") String duplicateAction,
             @RequestParam(value = "filename", required = false) String filename
-    ) throws IOException {
+    ) {
+        ResponseEntity<?> invalid = validateJobAndTaskForDownload(jobId, taskId);
+        if (invalid != null) {
+            return invalid;
+        }
         Path inputFile = jobStorageService.getInputFile(jobId);
-        if (inputFile == null) {
-            return ResponseEntity.status(HttpStatus.NOT_FOUND)
-                    .body(Map.of("error", "Upload session expired or already deleted. Please upload your .xlsx file again."));
-        }
-
         FetchTaskStatus task = platformQueueService.getProgress(taskId);
-        if (task == null || !jobId.equals(task.jobId())) {
-            return ResponseEntity.status(HttpStatus.NOT_FOUND)
-                    .body(Map.of("error", "Result task not found or expired."));
-        }
-        if (!"COMPLETED".equals(task.status())) {
-            return ResponseEntity.status(HttpStatus.CONFLICT)
-                    .body(Map.of("error", "Results are not ready yet. Please wait until fetching completes."));
+        if (!downloadSemaphore.tryAcquire()) {
+            return apiError(HttpStatus.SERVICE_UNAVAILABLE, "SERVER_BUSY", SERVER_BUSY_MESSAGE);
         }
 
-        String targetPlatform = task.platform() != null && !task.platform().isBlank()
-                ? task.platform()
-                : "Codeforces";
-        String action = "overwrite".equalsIgnoreCase(duplicateAction) ? "overwrite" : "skip";
-        ExcelWriterService.WriteOutcome outcome =
-                excelWriterService.writeResultsWithReport(inputFile, targetPlatform, task, action);
+        try {
+            String targetPlatform = task.platform() != null && !task.platform().isBlank()
+                    ? task.platform()
+                    : "Codeforces";
+            String action = "overwrite".equalsIgnoreCase(duplicateAction) ? "overwrite" : "skip";
+            ExcelWriterService.WriteOutcome outcome =
+                    excelWriterService.writeResultsWithReport(inputFile, targetPlatform, task, action);
+            jobStorageService.touchJob(jobId);
 
-        jobStorageService.touchJob(jobId);
-
-        String downloadName = buildUpdatedFilename(filename, "_updated.xlsx");
-        ResponseEntity.BodyBuilder builder = ResponseEntity.ok()
-                .header(HttpHeaders.CONTENT_DISPOSITION, "attachment; filename=\"" + downloadName + "\"")
-                .header("X-Job-Deleted", "false")
-                .contentType(MediaType.parseMediaType(
-                        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
-                ));
-        if (!outcome.skippedContests().isEmpty()) {
-            builder.header("X-Skipped-Contests", String.join(" | ", outcome.skippedContests()));
-            builder.header("X-Skipped-Count", String.valueOf(outcome.skippedContests().size()));
+            String downloadName = buildUpdatedFilename(filename, "_" + targetPlatform.toLowerCase() + "_updated.xlsx");
+            ResponseEntity.BodyBuilder builder = ResponseEntity.ok()
+                    .header(HttpHeaders.CONTENT_DISPOSITION, safeContentDisposition(downloadName))
+                    .header("X-Job-Deleted", "false")
+                    .header(HttpHeaders.CACHE_CONTROL, "no-store")
+                    .contentType(XLSX_MEDIA_TYPE);
+            if (!outcome.skippedContests().isEmpty()) {
+                builder.header("X-Skipped-Contests", String.join(" | ", outcome.skippedContests()));
+                builder.header("X-Skipped-Count", String.valueOf(outcome.skippedContests().size()));
+            }
+            return builder.body(outcome.bytes());
+        } catch (OutOfMemoryError ex) {
+            log.error("OutOfMemoryError while building platform workbook", ex);
+            return apiError(HttpStatus.SERVICE_UNAVAILABLE, "SERVER_BUSY", SERVER_BUSY_MESSAGE);
+        } catch (IOException ex) {
+            log.error("IOException while building platform workbook: {}", ex.getMessage(), ex);
+            return apiError(HttpStatus.INTERNAL_SERVER_ERROR, "WORKBOOK_WRITE_ERROR",
+                    "Could not prepare the Excel file right now. Please try again.");
+        } finally {
+            downloadSemaphore.release();
         }
-        return builder.body(outcome.bytes());
     }
 
     private List<ExcelWriterService.PlatformTaskPair> resolveCompletedTaskPairs(String jobId, List<String> taskIds) {
@@ -809,32 +895,35 @@ public class TrackerController {
     ) throws IOException {
         Path inputFile = jobStorageService.getInputFile(jobId);
         if (inputFile == null) {
-            return ResponseEntity.status(HttpStatus.NOT_FOUND)
-                    .body(Map.of("error", "Upload session expired or already deleted. Please upload your .xlsx file again."));
+            return apiError(HttpStatus.GONE, "JOB_EXPIRED", EXPIRED_JOB_MESSAGE);
         }
 
         RankingTaskStatus task = rankingService.getProgress(taskId);
         if (task == null || !jobId.equals(task.jobId())) {
-            return ResponseEntity.status(HttpStatus.NOT_FOUND)
-                    .body(Map.of("error", "Ranking task not found or expired."));
+            return apiError(HttpStatus.GONE, "TASK_EXPIRED", EXPIRED_JOB_MESSAGE);
         }
         if (!"COMPLETED".equals(task.status()) || task.ranking() == null) {
-            return ResponseEntity.status(HttpStatus.CONFLICT)
-                    .body(Map.of("error", "Rankings are not ready yet. Please wait until computation completes."));
+            return apiError(HttpStatus.CONFLICT, "TASK_NOT_READY",
+                    "Rankings are not ready yet. Please wait until computation completes.");
+        }
+        if (!downloadSemaphore.tryAcquire()) {
+            return apiError(HttpStatus.SERVICE_UNAVAILABLE, "SERVER_BUSY", SERVER_BUSY_MESSAGE);
         }
 
-        byte[] rankingBytes = excelWriterService.buildRankingWorkbook(task.ranking());
+        try {
+            byte[] rankingBytes = excelWriterService.buildRankingWorkbook(task.ranking());
+            jobStorageService.touchJob(jobId);
 
-        jobStorageService.touchJob(jobId);
-
-        String downloadName = buildUpdatedFilename(filename, "_ranking.xlsx");
-        return ResponseEntity.ok()
-                .header(HttpHeaders.CONTENT_DISPOSITION, "attachment; filename=\"" + downloadName + "\"")
-                .header("X-Job-Deleted", "false")
-                .contentType(MediaType.parseMediaType(
-                        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
-                ))
-                .body(rankingBytes);
+            String downloadName = buildUpdatedFilename(filename, "_ranking.xlsx");
+            return ResponseEntity.ok()
+                    .header(HttpHeaders.CONTENT_DISPOSITION, safeContentDisposition(downloadName))
+                    .header("X-Job-Deleted", "false")
+                    .header(HttpHeaders.CACHE_CONTROL, "no-store")
+                    .contentType(XLSX_MEDIA_TYPE)
+                    .body(rankingBytes);
+        } finally {
+            downloadSemaphore.release();
+        }
     }
 
     /**

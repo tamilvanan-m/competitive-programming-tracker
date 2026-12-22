@@ -812,35 +812,28 @@ public class TrackerController {
         }
 
         Path inputTemp = null;
+        long tReqStart = System.nanoTime();
         try {
             inputTemp = Files.createTempFile("cptracker-stateless-in-", ".xlsx");
             file.transferTo(inputTemp);
+            long tTransfer = System.nanoTime();
             excelParserService.validateXlsxFile(originalName, inputTemp);
+            long tValidate = System.nanoTime();
 
             String mode = onDuplicate != null ? onDuplicate.trim().toLowerCase() : "ask";
-            if ("ask".equals(mode)) {
-                boolean hasContest = pairs.stream().anyMatch(p -> p.task() != null && "CONTEST".equalsIgnoreCase(p.task().featureType()));
-                if (hasContest) {
-                    List<ExcelWriterService.DuplicateHeaderInfo> duplicates =
-                            excelWriterService.findDuplicateContestsAcrossTasks(inputTemp, pairs);
-                    if (!duplicates.isEmpty()) {
-                        Map<String, Object> conflict = new LinkedHashMap<>();
-                        conflict.put("status", HttpStatus.CONFLICT.value());
-                        conflict.put("code", "DUPLICATE_HEADERS");
-                        conflict.put("error", "Duplicate contest header(s) already exist in your Excel file.");
-                        conflict.put("message", "Duplicate contest header(s) already exist in your Excel file.");
-                        conflict.put("duplicates", duplicates);
-                        return ResponseEntity.status(HttpStatus.CONFLICT).body(conflict);
-                    }
-                }
-            }
-
-            String action = "overwrite".equals(mode) ? "overwrite" : "skip";
+            String action = "overwrite".equals(mode) ? "overwrite" : ("ask".equals(mode) ? "ask" : "skip");
             String suffix = pairs.size() == 1
                     ? "_" + pairs.get(0).platform().toLowerCase() + "_updated.xlsx"
                     : "_updated.xlsx";
             String downloadName = buildUpdatedFilename(filename != null ? filename : originalName, suffix);
-            return writeAndStreamWorkbook(inputTemp, pairs, action, downloadName, null);
+            ResponseEntity<?> res = writeAndStreamWorkbook(inputTemp, pairs, action, downloadName, null);
+            log.info("Stateless download complete: transfer={}ms validate={}ms totalBeforeStream={}ms mode={} status={}",
+                    (tTransfer - tReqStart) / 1_000_000L,
+                    (tValidate - tTransfer) / 1_000_000L,
+                    (System.nanoTime() - tReqStart) / 1_000_000L,
+                    mode,
+                    res.getStatusCode().value());
+            return res;
         } catch (ExcelValidationException ex) {
             return apiError(HttpStatus.BAD_REQUEST, "VALIDATION_ERROR", ex.getMessage());
         } catch (OutOfMemoryError ex) {
@@ -879,6 +872,15 @@ public class TrackerController {
                         report.outputFile(), report.contentLength(), report.skippedContests()
                 );
                 return buildStreamingXlsxResponse(downloadName, outcome);
+            } catch (StreamingXlsxPatcher.DuplicateHeadersException ex) {
+                deleteQuietly(outputFile);
+                Map<String, Object> conflict = new LinkedHashMap<>();
+                conflict.put("status", HttpStatus.CONFLICT.value());
+                conflict.put("code", "DUPLICATE_HEADERS");
+                conflict.put("error", "Duplicate contest header(s) already exist in your Excel file.");
+                conflict.put("message", "Duplicate contest header(s) already exist in your Excel file.");
+                conflict.put("duplicates", ex.getDuplicates());
+                return ResponseEntity.status(HttpStatus.CONFLICT).body(conflict);
             } catch (StreamingXlsxPatcher.UnsupportedSheetException ex) {
                 deleteQuietly(outputFile);
                 long availableHeapMb = availableHeapMb();

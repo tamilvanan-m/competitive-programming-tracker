@@ -306,12 +306,12 @@ export function ResultsOverviewView({
                 ? "Checking headers..."
                 : isContest && platformsWithResults.length > 1
                   ? allDownloading
-                    ? "Preparing .xlsx..."
+                    ? "Preparing file..."
                     : allPlatformsDownloaded
                       ? "Download All Again"
                       : "Download All Platforms .xlsx"
                   : singleDownloading
-                    ? "Preparing .xlsx..."
+                    ? "Preparing file..."
                     : singleDownloaded
                       ? "Download Again"
                       : isContest
@@ -520,7 +520,7 @@ export function ResultsOverviewView({
                   className="cp-btn-secondary w-full py-1.5 text-xs"
                 >
                   <Download className="h-3.5 w-3.5" aria-hidden="true" />
-                  <span>{dling ? "Preparing..." : dl ? `Download ${platform} Again` : `Download ${platform} .xlsx`}</span>
+                  <span>{dling ? "Preparing file..." : dl ? `Download ${platform} Again` : `Download ${platform} .xlsx`}</span>
                 </button>
               </div>
             );

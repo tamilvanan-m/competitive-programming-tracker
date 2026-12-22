@@ -35,6 +35,7 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.TreeMap;
+import java.util.zip.Deflater;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipFile;
 import java.util.zip.ZipOutputStream;
@@ -78,6 +79,22 @@ public class StreamingXlsxPatcher {
     public static class UnsupportedSheetException extends IOException {
         public UnsupportedSheetException(String message) {
             super(message);
+        }
+    }
+
+    /**
+     * Raised during the single-pass scan when onDuplicate="ask" finds existing contest headers.
+     */
+    public static class DuplicateHeadersException extends IOException {
+        private final List<ExcelWriterService.DuplicateHeaderInfo> duplicates;
+
+        public DuplicateHeadersException(List<ExcelWriterService.DuplicateHeaderInfo> duplicates) {
+            super("Duplicate contest header(s) already exist in your Excel file.");
+            this.duplicates = List.copyOf(duplicates);
+        }
+
+        public List<ExcelWriterService.DuplicateHeaderInfo> getDuplicates() {
+            return duplicates;
         }
     }
 
@@ -249,13 +266,16 @@ public class StreamingXlsxPatcher {
             List<ExcelWriterService.PlatformTaskPair> pairs,
             String duplicateAction
     ) throws IOException {
+        boolean askDuplicates = "ask".equalsIgnoreCase(duplicateAction);
         boolean overwriteDuplicates = "overwrite".equalsIgnoreCase(duplicateAction);
+        List<ExcelWriterService.DuplicateHeaderInfo> foundDuplicates = new ArrayList<>();
         List<String> skippedContests = new ArrayList<>();
         List<String> patchedSheets = new ArrayList<>();
         Map<String, SheetPatchDetail> sheetDetails = new LinkedHashMap<>();
         List<String> warnings = new ArrayList<>();
         boolean anyFormulas = false;
 
+        long tStart = System.nanoTime();
         XMLInputFactory xmlIn = createSafeInputFactory();
         XMLOutputFactory xmlOut = XMLOutputFactory.newInstance();
 
@@ -264,6 +284,7 @@ public class StreamingXlsxPatcher {
             Map<String, String> sheetNameToPath = parseWorkbookSheets(zip, xmlIn, rels);
             List<String> sharedStrings = loadSharedStringsIfPresent(zip, xmlIn);
             Set<String> hyperlinkStyles = loadHyperlinkStyleIndexes(zip, xmlIn);
+            long tMeta = System.nanoTime();
 
             Map<String, SheetPlan> plansByEntryPath = new LinkedHashMap<>();
             for (ExcelWriterService.PlatformTaskPair pair : pairs) {
@@ -286,7 +307,7 @@ public class StreamingXlsxPatcher {
                 SheetPlan plan = scanAndPlanSheet(
                         zip, sheetEntry, xmlIn, sharedStrings, hyperlinkStyles,
                         platform, matchedSheetName, entryPath, pair.task(),
-                        overwriteDuplicates, skippedContests, warnings
+                        askDuplicates, overwriteDuplicates, foundDuplicates, skippedContests, warnings
                 );
                 if (plan != null) {
                     plansByEntryPath.put(entryPath, plan);
@@ -298,10 +319,18 @@ public class StreamingXlsxPatcher {
                 }
             }
 
+            if (askDuplicates && !foundDuplicates.isEmpty()) {
+                log.info("Streaming duplicate check: duplicates={} scan={}ms (single pass, no POI)",
+                        foundDuplicates.size(), (System.nanoTime() - tStart) / 1_000_000L);
+                throw new DuplicateHeadersException(foundDuplicates);
+            }
+            long tScan = System.nanoTime();
+
             boolean hasCalcChain = zip.getEntry("xl/calcChain.xml") != null;
             boolean setFullCalc = anyFormulas || hasCalcChain;
-            try (ZipOutputStream zos = new ZipOutputStream(new BufferedOutputStream(Files.newOutputStream(outputFile)))) {
-                byte[] buffer = new byte[16 * 1024];
+            try (ZipOutputStream zos = new ZipOutputStream(new BufferedOutputStream(Files.newOutputStream(outputFile), 64 * 1024))) {
+                zos.setLevel(Deflater.BEST_SPEED);
+                byte[] buffer = new byte[64 * 1024];
                 Enumeration<? extends ZipEntry> entries = zip.entries();
                 while (entries.hasMoreElements()) {
                     ZipEntry src = entries.nextElement();
@@ -311,15 +340,15 @@ public class StreamingXlsxPatcher {
 
                     SheetPlan plan = plansByEntryPath.get(name);
                     if (plan != null) {
-                        try (InputStream in = new BufferedInputStream(zip.getInputStream(src))) {
+                        try (InputStream in = new BufferedInputStream(zip.getInputStream(src), 64 * 1024)) {
                             rewriteSheetXml(in, zos, xmlIn, xmlOut, plan);
                         }
                     } else if (setFullCalc && "xl/workbook.xml".equals(name)) {
-                        try (InputStream in = new BufferedInputStream(zip.getInputStream(src))) {
+                        try (InputStream in = new BufferedInputStream(zip.getInputStream(src), 16 * 1024)) {
                             rewriteWorkbookFullCalc(in, zos, xmlIn, xmlOut);
                         }
                     } else {
-                        try (InputStream in = zip.getInputStream(src)) {
+                        try (InputStream in = new BufferedInputStream(zip.getInputStream(src), 64 * 1024)) {
                             int n;
                             while ((n = in.read(buffer)) >= 0) {
                                 zos.write(buffer, 0, n);
@@ -329,10 +358,19 @@ public class StreamingXlsxPatcher {
                     zos.closeEntry();
                 }
             }
+            long tEnd = System.nanoTime();
+            long outSize = Files.size(outputFile);
+            log.info("Streaming patch timings: meta={}ms scan={}ms write={}ms total={}ms sheets={} outSize={}KB",
+                    (tMeta - tStart) / 1_000_000L,
+                    (tScan - tMeta) / 1_000_000L,
+                    (tEnd - tScan) / 1_000_000L,
+                    (tEnd - tStart) / 1_000_000L,
+                    patchedSheets.size(),
+                    outSize / 1024L);
 
             return new PatchReport(
                     outputFile,
-                    Files.size(outputFile),
+                    outSize,
                     List.copyOf(skippedContests),
                     List.copyOf(patchedSheets),
                     sheetDetails,
@@ -358,7 +396,9 @@ public class StreamingXlsxPatcher {
             String sheetName,
             String entryPath,
             FetchTaskStatus task,
+            boolean askDuplicates,
             boolean overwriteDuplicates,
+            List<ExcelWriterService.DuplicateHeaderInfo> foundDuplicates,
             List<String> skippedContests,
             List<String> warnings
     ) throws IOException, XMLStreamException {
@@ -638,6 +678,17 @@ public class StreamingXlsxPatcher {
 
                 int startCol;
                 if (existingCol >= 0) {
+                    if (askDuplicates) {
+                        foundDuplicates.add(new ExcelWriterService.DuplicateHeaderInfo(
+                                platform,
+                                contest.contestKey(),
+                                contest.displayTitle(),
+                                spec.fullAttended(),
+                                spec.fullSolved(),
+                                existingCol
+                        ));
+                        continue;
+                    }
                     if (!overwriteDuplicates) {
                         skippedContests.add(platform + ": " + spec.fullLabel());
                         continue;

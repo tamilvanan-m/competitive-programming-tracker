@@ -338,16 +338,51 @@ function parseDownloadFilename(disposition, fallbackName) {
   return fallbackName;
 }
 
+const generatedXlsxCache = new Map();
+
+/**
+ * Clears cached generated .xlsx Blobs (called when results change, file is removed, or session resets).
+ */
+export function clearDownloadCache() {
+  generatedXlsxCache.clear();
+}
+
+function triggerBlobDownload(blob, downloadName) {
+  const blobUrl = URL.createObjectURL(blob);
+  const link = document.createElement("a");
+  link.href = blobUrl;
+  link.download = downloadName;
+  link.style.display = "none";
+  document.body.appendChild(link);
+  link.click();
+  link.remove();
+  setTimeout(() => URL.revokeObjectURL(blobUrl), 5000);
+}
+
 /**
  * Stateless download: POSTs the stored Excel file + results JSON + onDuplicate=ask|skip|overwrite
  * to /api/download/stateless in one request. Returns { conflict: true, duplicates } on HTTP 409,
  * or triggers a hidden Blob download without navigating away from the Results page.
+ * Caches generated Blobs in memory for instant repeat downloads until cleared.
  */
 export async function statelessDownloadBlob(file, pairs, { onDuplicate = "ask", filename = "", fallbackName = "cp_tracker_updated.xlsx" } = {}) {
   const NO_RESPONSE_MSG = "The server didn't respond. Try again in a minute.";
   if (!file) {
     throw makeApiError(400, {}, "Please re-upload your .xlsx file to download.");
   }
+  const cacheKey = [
+    file.name,
+    file.size,
+    file.lastModified || 0,
+    onDuplicate,
+    pairs.map((p) => `${p.platform}:${p.task?.taskId || ""}:${p.task?.completed || 0}`).join("|"),
+  ].join("::");
+  const cached = generatedXlsxCache.get(cacheKey);
+  if (cached) {
+    triggerBlobDownload(cached.blob, cached.downloadName);
+    return { conflict: false, downloadName: cached.downloadName, skippedContests: cached.skippedContests, jobDeleted: false, cached: true };
+  }
+
   const formData = new FormData();
   formData.append("file", file, filename || file.name || "workbook.xlsx");
   formData.append("tasksJson", JSON.stringify(pairs));
@@ -400,16 +435,9 @@ export async function statelessDownloadBlob(file, pairs, { onDuplicate = "ask", 
         ? skippedHeader.split(" | ").map((s) => s.trim()).filter(Boolean)
         : [];
 
-      const blobUrl = URL.createObjectURL(blob);
-      const link = document.createElement("a");
-      link.href = blobUrl;
-      link.download = downloadName;
-      link.style.display = "none";
-      document.body.appendChild(link);
-      link.click();
-      link.remove();
-      setTimeout(() => URL.revokeObjectURL(blobUrl), 5000);
-      return { conflict: false, downloadName, skippedContests, jobDeleted: false };
+      generatedXlsxCache.set(cacheKey, { blob, downloadName, skippedContests });
+      triggerBlobDownload(blob, downloadName);
+      return { conflict: false, downloadName, skippedContests, jobDeleted: false, cached: false };
     } catch (err) {
       lastError = err;
       if ((err?.name === "TypeError" || err?.isNetworkError) && attempt < retryDelaysMs.length) {

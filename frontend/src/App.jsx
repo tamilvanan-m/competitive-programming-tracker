@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { MotionConfig } from "framer-motion";
 import {
+  clearDownloadCache,
   deleteJob,
   downloadBlob,
   fetchJson,
@@ -437,6 +438,7 @@ export default function App() {
   }
 
   function resetAllTasks() {
+    clearDownloadCache();
     stopAllPolling();
     restoredTaskIdsRef.current = {
       contestTaskIds: {},
@@ -714,6 +716,7 @@ export default function App() {
   }
 
   async function handleRemoveFile() {
+    clearDownloadCache();
     runGenerationRef.current += 1;
     stopAllPolling();
     const jobToDelete = activeJobId;

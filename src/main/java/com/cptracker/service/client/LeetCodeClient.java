@@ -115,8 +115,7 @@ public class LeetCodeClient {
     private final ObjectMapper objectMapper;
     private final HttpClient httpClient;
 
-    private final Object rateLock = new Object();
-    private long lastRequestEpochMs = 0L;
+    private final PlatformRateLimiter rateLimiter;
 
     private final Object cacheLock = new Object();
     private List<LeetCodeContest> cachedContests = List.of();
@@ -126,6 +125,13 @@ public class LeetCodeClient {
     public LeetCodeClient(TrackerProperties properties, ObjectMapper objectMapper) {
         this.properties = properties;
         this.objectMapper = objectMapper;
+        this.rateLimiter = new PlatformRateLimiter(
+                "LeetCode",
+                properties.getLeetcodeMaxConcurrentRequests(),
+                properties.getLeetcodeRequestDelayMs(),
+                2_000L,
+                properties.getClientMaxRetries()
+        );
         this.httpClient = HttpClient.newBuilder()
                 .connectTimeout(Duration.ofSeconds(10))
                 .build();
@@ -815,73 +821,61 @@ public class LeetCodeClient {
         }
     }
 
-    private final Object requestSerialLock = new Object();
-
     private JsonNode postGraphQlWithRetry(String query, Map<String, Object> variables)
             throws IOException, InterruptedException {
-        synchronized (requestSerialLock) {
-            String requestBody = objectMapper.writeValueAsString(Map.of(
-                    "query", query,
-                    "variables", variables
-            ));
+        String requestBody = objectMapper.writeValueAsString(Map.of(
+                "query", query,
+                "variables", variables
+        ));
 
-            IOException lastIo = null;
-            for (int attempt = 0; attempt <= MAX_RETRIES; attempt++) {
-                respectRateLimit();
-                if (attempt > 0) {
-                    Thread.sleep(2_000L * attempt);
-                }
-
-                HttpRequest request = HttpRequest.newBuilder(URI.create(properties.getLeetcodeApiUrl()))
-                        .timeout(Duration.ofSeconds(15))
-                        .header("Content-Type", "application/json")
-                        .header("Accept", "application/json")
-                        .header("Origin", "https://leetcode.com")
-                        .header("Referer", "https://leetcode.com/")
-                        .POST(HttpRequest.BodyPublishers.ofString(requestBody))
-                        .build();
-
-                try {
-                    HttpResponse<String> response = httpClient.send(request, HttpResponse.BodyHandlers.ofString());
-                    int code = response.statusCode();
-                    if (code == 403 || code == 429) {
-                        lastIo = new HttpBlockedException("LeetCode blocked request (HTTP " + code + ")");
-                        continue;
-                    }
-                    if (code == 502 || code == 503 || code == 504) {
-                        lastIo = new IOException("Transient HTTP " + code);
-                        continue;
-                    }
-                    if (code >= 400) {
-                        throw new IOException("LeetCode HTTP " + code);
-                    }
-                    return objectMapper.readTree(response.body());
-                } catch (IOException ex) {
-                    lastIo = ex;
-                }
+        int maxRetries = rateLimiter.getMaxRetries();
+        IOException lastIo = null;
+        for (int attempt = 0; attempt <= maxRetries; attempt++) {
+            if (attempt > 0) {
+                rateLimiter.sleepRetryBackoff(attempt);
             }
-            throw lastIo != null ? lastIo : new IOException("LeetCode request failed");
+
+            HttpRequest request = HttpRequest.newBuilder(URI.create(properties.getLeetcodeApiUrl()))
+                    .timeout(Duration.ofSeconds(15))
+                    .header("Content-Type", "application/json")
+                    .header("Accept", "application/json")
+                    .header("Origin", "https://leetcode.com")
+                    .header("Referer", "https://leetcode.com/")
+                    .POST(HttpRequest.BodyPublishers.ofString(requestBody))
+                    .build();
+
+            HttpResponse<String> response;
+            rateLimiter.acquire();
+            try {
+                response = httpClient.send(request, HttpResponse.BodyHandlers.ofString());
+            } catch (IOException ex) {
+                lastIo = ex;
+                continue;
+            } finally {
+                rateLimiter.release();
+            }
+
+            int code = response.statusCode();
+            if (code == 403 || code == 429) {
+                rateLimiter.recordRateLimit(attempt);
+                lastIo = new HttpBlockedException("LeetCode blocked request (HTTP " + code + ")");
+                continue;
+            }
+            if (code == 502 || code == 503 || code == 504) {
+                lastIo = new IOException("Transient HTTP " + code);
+                continue;
+            }
+            if (code >= 400) {
+                throw new IOException("LeetCode HTTP " + code);
+            }
+            return objectMapper.readTree(response.body());
         }
+        throw lastIo != null ? lastIo : new IOException("LeetCode request failed");
     }
 
     private static final class HttpBlockedException extends IOException {
         private HttpBlockedException(String message) {
             super(message);
-        }
-    }
-
-    private void respectRateLimit() throws InterruptedException {
-        long delayMs = properties.getLeetcodeRequestDelayMs();
-        if (delayMs <= 0) {
-            return;
-        }
-        synchronized (rateLock) {
-            long now = System.currentTimeMillis();
-            long elapsed = now - lastRequestEpochMs;
-            if (lastRequestEpochMs > 0 && elapsed < delayMs) {
-                Thread.sleep(delayMs - elapsed);
-            }
-            lastRequestEpochMs = System.currentTimeMillis();
         }
     }
 

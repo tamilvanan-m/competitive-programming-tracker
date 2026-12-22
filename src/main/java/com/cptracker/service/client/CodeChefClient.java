@@ -94,7 +94,7 @@ public class CodeChefClient {
     private final ObjectMapper objectMapper;
     private final HttpClient httpClient;
 
-    private final Object requestSerialLock = new Object();
+    private final PlatformRateLimiter rateLimiter;
     private long lastRequestStartEpochMs = 0L;
 
     private final Object cacheLock = new Object();
@@ -103,6 +103,13 @@ public class CodeChefClient {
 
     public CodeChefClient(TrackerProperties properties, ObjectMapper objectMapper) {
         this.properties = properties;
+        this.rateLimiter = new PlatformRateLimiter(
+                "CodeChef",
+                properties.getCodechefMaxConcurrentRequests(),
+                properties.getCodechefMinDelayMs(),
+                3_000L,
+                properties.getClientMaxRetries()
+        );
         this.objectMapper = objectMapper;
         this.httpClient = HttpClient.newBuilder()
                 .version(HttpClient.Version.HTTP_2)
@@ -987,74 +994,75 @@ public class CodeChefClient {
         long totalNetworkMs = 0L;
         long totalRetryBackoffMs = 0L;
 
-        synchronized (requestSerialLock) {
-            IOException lastIo = null;
-            for (int attempt = 0; attempt <= MAX_BLOCK_RETRIES; attempt++) {
-                if (attempt == 0) {
-                    long scheduledDelayMs = session.pacer().nextTargetDelayMs();
-                    waitMs = sleepUntilNextSlotFromStart(scheduledDelayMs);
-                    session.recordWaitMs(waitMs);
-                    session.recordDelaySample(scheduledDelayMs);
-                }
+        IOException lastIo = null;
+        int maxRetries = rateLimiter.getMaxRetries();
+        for (int attempt = 0; attempt <= maxRetries; attempt++) {
+            if (attempt == 0) {
+                long scheduledDelayMs = session.pacer().nextTargetDelayMs();
+                waitMs = sleepUntilNextSlotFromStart(scheduledDelayMs);
+                session.recordWaitMs(waitMs);
+                session.recordDelaySample(scheduledDelayMs);
+            }
 
+            HttpRequest request = HttpRequest.newBuilder(URI.create(url))
+                    .timeout(Duration.ofSeconds(15))
+                    .header("User-Agent", HONEST_USER_AGENT)
+                    .header("Accept", acceptHeader)
+                    .header("Accept-Encoding", "gzip")
+                    .GET()
+                    .build();
+
+            long netStart = System.currentTimeMillis();
+            HttpResponse<byte[]> response;
+            rateLimiter.acquire();
+            try {
                 // Mark request START time right before sending so network & parsing time overlap the next pacing slot.
                 lastRequestStartEpochMs = System.currentTimeMillis();
                 session.recordHttpRequest();
-
-                HttpRequest request = HttpRequest.newBuilder(URI.create(url))
-                        .timeout(Duration.ofSeconds(15))
-                        .header("User-Agent", HONEST_USER_AGENT)
-                        .header("Accept", acceptHeader)
-                        .header("Accept-Encoding", "gzip")
-                        .GET()
-                        .build();
-
-                long netStart = System.currentTimeMillis();
-                try {
-                    HttpResponse<byte[]> response = httpClient.send(request, HttpResponse.BodyHandlers.ofByteArray());
-                    long netElapsed = System.currentTimeMillis() - netStart;
-                    totalNetworkMs += netElapsed;
-                    session.recordNetworkMs(netElapsed);
-
-                    int code = response.statusCode();
-                    String body = decodeResponseBody(response);
-                    boolean blocked = code == 403 || code == 429 || isBotChallenge(body);
-                    boolean transientErr = code == 502 || code == 503 || code == 504;
-
-                    if (blocked) {
-                        session.pacer().onBlocked();
-                        session.recordBlock();
-                    } else if (code >= 200 && code < 300) {
-                        session.pacer().onSuccess();
-                    }
-
-                    if ((blocked || transientErr) && attempt < MAX_BLOCK_RETRIES) {
-                        long backoffWait = computeRetryWaitMs(attempt, response);
-                        if (backoffWait > 0) {
-                            Thread.sleep(backoffWait);
-                            totalRetryBackoffMs += backoffWait;
-                            session.recordRetryBackoffMs(backoffWait);
-                        }
-                        continue;
-                    }
-                    return new DecodedResponse(code, body, waitMs, totalNetworkMs, totalRetryBackoffMs);
-                } catch (IOException ex) {
-                    long netElapsed = System.currentTimeMillis() - netStart;
-                    totalNetworkMs += netElapsed;
-                    session.recordNetworkMs(netElapsed);
-                    lastIo = ex;
-                    if (attempt < MAX_BLOCK_RETRIES) {
-                        long backoffWait = backoffForAttempt(attempt);
-                        if (backoffWait > 0) {
-                            Thread.sleep(backoffWait);
-                            totalRetryBackoffMs += backoffWait;
-                            session.recordRetryBackoffMs(backoffWait);
-                        }
-                    }
+                response = httpClient.send(request, HttpResponse.BodyHandlers.ofByteArray());
+            } catch (IOException ex) {
+                long netElapsed = System.currentTimeMillis() - netStart;
+                totalNetworkMs += netElapsed;
+                session.recordNetworkMs(netElapsed);
+                lastIo = ex;
+                if (attempt < maxRetries) {
+                    rateLimiter.sleepRetryBackoff(attempt + 1);
+                    continue;
                 }
+                throw lastIo;
+            } finally {
+                rateLimiter.release();
             }
-            throw lastIo != null ? lastIo : new IOException("CodeChef request failed");
+
+            long netElapsed = System.currentTimeMillis() - netStart;
+            totalNetworkMs += netElapsed;
+            session.recordNetworkMs(netElapsed);
+
+            int code = response.statusCode();
+            String body = decodeResponseBody(response);
+            boolean blocked = code == 403 || code == 429 || isBotChallenge(body);
+            boolean transientErr = code == 502 || code == 503 || code == 504;
+
+            if (blocked) {
+                rateLimiter.recordRateLimit(attempt);
+                session.pacer().onBlocked();
+                session.recordBlock();
+            } else if (code >= 200 && code < 300) {
+                session.pacer().onSuccess();
+            }
+
+            if ((blocked || transientErr) && attempt < maxRetries) {
+                long backoffWait = computeRetryWaitMs(attempt, response);
+                if (backoffWait > 0) {
+                    Thread.sleep(backoffWait);
+                    totalRetryBackoffMs += backoffWait;
+                    session.recordRetryBackoffMs(backoffWait);
+                }
+                continue;
+            }
+            return new DecodedResponse(code, body, waitMs, totalNetworkMs, totalRetryBackoffMs);
         }
+        throw lastIo != null ? lastIo : new IOException("CodeChef request failed");
     }
 
     /**

@@ -52,9 +52,7 @@ public class CodeforcesClient {
     private final ObjectMapper objectMapper;
     private final HttpClient httpClient;
 
-    private final Object requestSerialLock = new Object();
-    private final Object rateLock = new Object();
-    private long lastRequestEpochMs = 0L;
+    private final PlatformRateLimiter rateLimiter;
 
     private final Object cacheLock = new Object();
     private List<CodeforcesContest> cachedContests = List.of();
@@ -63,6 +61,13 @@ public class CodeforcesClient {
     public CodeforcesClient(TrackerProperties properties, ObjectMapper objectMapper) {
         this.properties = properties;
         this.objectMapper = objectMapper;
+        this.rateLimiter = new PlatformRateLimiter(
+                "Codeforces",
+                properties.getCodeforcesMaxConcurrentRequests(),
+                properties.getCodeforcesRequestDelayMs(),
+                2_500L,
+                properties.getClientMaxRetries()
+        );
         this.httpClient = HttpClient.newBuilder()
                 .connectTimeout(Duration.ofSeconds(10))
                 .build();
@@ -682,68 +687,58 @@ public class CodeforcesClient {
     }
 
     private JsonNode getJsonWithRetry(String url) throws IOException, InterruptedException {
-        synchronized (requestSerialLock) {
-            IOException lastIo = null;
-            for (int attempt = 0; attempt <= MAX_RETRIES; attempt++) {
-                respectRateLimit();
-                if (attempt > 0) {
-                    Thread.sleep(2_500L * attempt);
-                }
-
-                HttpRequest request = HttpRequest.newBuilder(URI.create(url))
-                        .timeout(Duration.ofSeconds(15))
-                        .header("Accept", "application/json")
-                        .GET()
-                        .build();
-
-                try {
-                    HttpResponse<String> response = httpClient.send(request, HttpResponse.BodyHandlers.ofString());
-                    int code = response.statusCode();
-
-                    if (code == 403 || code == 429) {
-                        lastIo = new HttpBlockedException("Codeforces blocked request (HTTP " + code + ")");
-                        continue;
-                    }
-                    if (code == 502 || code == 503 || code == 504) {
-                        lastIo = new IOException("Transient HTTP " + code);
-                        continue;
-                    }
-
-                    JsonNode root = objectMapper.readTree(response.body());
-                    String comment = root.path("comment").asText("");
-                    if (!"OK".equalsIgnoreCase(root.path("status").asText(""))
-                            && comment.toLowerCase(Locale.ROOT).contains("limit")
-                            && attempt < MAX_RETRIES) {
-                        lastIo = new HttpBlockedException(comment);
-                        continue;
-                    }
-                    return root;
-                } catch (IOException ex) {
-                    lastIo = ex;
-                }
+        int maxRetries = rateLimiter.getMaxRetries();
+        IOException lastIo = null;
+        for (int attempt = 0; attempt <= maxRetries; attempt++) {
+            if (attempt > 0) {
+                rateLimiter.sleepRetryBackoff(attempt);
             }
-            throw lastIo != null ? lastIo : new IOException("Codeforces request failed");
+
+            HttpRequest request = HttpRequest.newBuilder(URI.create(url))
+                    .timeout(Duration.ofSeconds(15))
+                    .header("Accept", "application/json")
+                    .GET()
+                    .build();
+
+            HttpResponse<String> response;
+            rateLimiter.acquire();
+            try {
+                response = httpClient.send(request, HttpResponse.BodyHandlers.ofString());
+            } catch (IOException ex) {
+                lastIo = ex;
+                continue;
+            } finally {
+                rateLimiter.release();
+            }
+
+            int code = response.statusCode();
+            if (code == 403 || code == 429) {
+                rateLimiter.recordRateLimit(attempt);
+                lastIo = new HttpBlockedException("Codeforces blocked request (HTTP " + code + ")");
+                continue;
+            }
+            if (code == 502 || code == 503 || code == 504) {
+                lastIo = new IOException("Transient HTTP " + code);
+                continue;
+            }
+
+            JsonNode root = objectMapper.readTree(response.body());
+            String comment = root.path("comment").asText("");
+            if (!"OK".equalsIgnoreCase(root.path("status").asText(""))
+                    && comment.toLowerCase(Locale.ROOT).contains("limit")
+                    && attempt < maxRetries) {
+                rateLimiter.recordRateLimit(attempt);
+                lastIo = new HttpBlockedException(comment);
+                continue;
+            }
+            return root;
         }
+        throw lastIo != null ? lastIo : new IOException("Codeforces request failed");
     }
 
     private static final class HttpBlockedException extends IOException {
         private HttpBlockedException(String message) {
             super(message);
-        }
-    }
-
-    private void respectRateLimit() throws InterruptedException {
-        long delayMs = properties.getCodeforcesRequestDelayMs();
-        if (delayMs <= 0) {
-            return;
-        }
-        synchronized (rateLock) {
-            long now = System.currentTimeMillis();
-            long elapsed = now - lastRequestEpochMs;
-            if (lastRequestEpochMs > 0 && elapsed < delayMs) {
-                Thread.sleep(delayMs - elapsed);
-            }
-            lastRequestEpochMs = System.currentTimeMillis();
         }
     }
 

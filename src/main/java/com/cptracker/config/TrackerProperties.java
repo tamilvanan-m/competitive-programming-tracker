@@ -18,6 +18,11 @@ public class TrackerProperties {
     private int uploadRateWindowSeconds = 60;
     private int jobTtlMinutes = 30;
     private String excelWriter = "streaming";
+    private int maxActiveJobs = 5;
+    private int codeforcesMaxConcurrentRequests = 1;
+    private int leetcodeMaxConcurrentRequests = 1;
+    private int codechefMaxConcurrentRequests = 1;
+    private int clientMaxRetries = 3;
     private String codeforcesApiBaseUrl = "https://codeforces.com/api";
     private long codeforcesRequestDelayMs = 2100;
     private int codeforcesContestCacheMinutes = 10;
@@ -97,6 +102,46 @@ public class TrackerProperties {
 
     public void setExcelWriter(String excelWriter) {
         this.excelWriter = excelWriter;
+    }
+
+    public int getMaxActiveJobs() {
+        return maxActiveJobs;
+    }
+
+    public void setMaxActiveJobs(int maxActiveJobs) {
+        this.maxActiveJobs = maxActiveJobs;
+    }
+
+    public int getCodeforcesMaxConcurrentRequests() {
+        return codeforcesMaxConcurrentRequests;
+    }
+
+    public void setCodeforcesMaxConcurrentRequests(int codeforcesMaxConcurrentRequests) {
+        this.codeforcesMaxConcurrentRequests = codeforcesMaxConcurrentRequests;
+    }
+
+    public int getLeetcodeMaxConcurrentRequests() {
+        return leetcodeMaxConcurrentRequests;
+    }
+
+    public void setLeetcodeMaxConcurrentRequests(int leetcodeMaxConcurrentRequests) {
+        this.leetcodeMaxConcurrentRequests = leetcodeMaxConcurrentRequests;
+    }
+
+    public int getCodechefMaxConcurrentRequests() {
+        return codechefMaxConcurrentRequests;
+    }
+
+    public void setCodechefMaxConcurrentRequests(int codechefMaxConcurrentRequests) {
+        this.codechefMaxConcurrentRequests = codechefMaxConcurrentRequests;
+    }
+
+    public int getClientMaxRetries() {
+        return clientMaxRetries;
+    }
+
+    public void setClientMaxRetries(int clientMaxRetries) {
+        this.clientMaxRetries = clientMaxRetries;
     }
 
     public String getCodeforcesApiBaseUrl() {

@@ -16,13 +16,16 @@ import org.springframework.stereotype.Service;
 import java.time.Instant;
 import java.time.LocalDate;
 import java.time.temporal.ChronoUnit;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Comparator;
+import java.util.Deque;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -43,10 +46,120 @@ public class PlatformQueueService {
     private final CodeChefClient codeChefClient;
     private final JobStorageService jobStorageService;
     private final TrackerProperties properties;
-    private final ExecutorService codeforcesExecutor = Executors.newSingleThreadExecutor();
-    private final ExecutorService leetcodeExecutor = Executors.newSingleThreadExecutor();
-    private final ExecutorService codechefExecutor = Executors.newSingleThreadExecutor();
+    private final PlatformPool codeforcesPool;
+    private final PlatformPool leetcodePool;
+    private final PlatformPool codechefPool;
     private final Map<String, TaskState> tasks = new ConcurrentHashMap<>();
+
+    private record QueuedEntry(String taskId, Runnable work, CompletableFuture<Void> future) {
+    }
+
+    /**
+     * Bounded per-platform worker pool with strict FIFO queue and live 1-based queuePosition.
+     * Releases its slot in finally on completion, failure, or cancel.
+     */
+    private static final class PlatformPool {
+        private final ExecutorService executor;
+        private final int maxActive;
+        private int activeCount = 0;
+        private final Deque<QueuedEntry> waiting = new ArrayDeque<>();
+
+        PlatformPool(int maxActive) {
+            this.maxActive = Math.max(1, maxActive);
+            this.executor = Executors.newFixedThreadPool(this.maxActive);
+        }
+
+        synchronized Future<?> submit(String taskId, Runnable work) {
+            CompletableFuture<Void> handle = new CompletableFuture<>();
+            if (activeCount < maxActive) {
+                activeCount++;
+                runOnExecutor(handle, work);
+            } else {
+                waiting.addLast(new QueuedEntry(taskId, work, handle));
+            }
+            return handle;
+        }
+
+        private void runOnExecutor(CompletableFuture<Void> handle, Runnable work) {
+            try {
+                executor.submit(() -> {
+                    if (handle.isCancelled()) {
+                        onSlotReleased();
+                        return;
+                    }
+                    try {
+                        work.run();
+                        handle.complete(null);
+                    } catch (Throwable t) {
+                        handle.completeExceptionally(t);
+                    } finally {
+                        onSlotReleased();
+                    }
+                });
+            } catch (Throwable t) {
+                handle.completeExceptionally(t);
+                onSlotReleased();
+            }
+        }
+
+        private synchronized void onSlotReleased() {
+            activeCount = Math.max(0, activeCount - 1);
+            while (activeCount < maxActive && !waiting.isEmpty()) {
+                QueuedEntry next = waiting.removeFirst();
+                if (next.future().isCancelled()) {
+                    continue;
+                }
+                activeCount++;
+                runOnExecutor(next.future(), next.work());
+            }
+        }
+
+        synchronized void cancelWaiting(String taskId) {
+            waiting.removeIf(entry -> {
+                if (entry.taskId().equals(taskId)) {
+                    entry.future().cancel(true);
+                    return true;
+                }
+                return false;
+            });
+        }
+
+        synchronized int queuePositionOf(String taskId) {
+            int pos = 1;
+            for (QueuedEntry entry : waiting) {
+                if (entry.taskId().equals(taskId)) {
+                    return pos;
+                }
+                pos++;
+            }
+            return 0;
+        }
+
+        void shutdown() {
+            executor.shutdownNow();
+        }
+    }
+
+    private PlatformPool poolFor(String platform) {
+        if ("Codeforces".equals(platform)) {
+            return codeforcesPool;
+        } else if ("LeetCode".equals(platform)) {
+            return leetcodePool;
+        }
+        return codechefPool;
+    }
+
+    private void ensureNoActiveJobForUserAndPlatform(String jobId, String platform) {
+        for (TaskState state : tasks.values()) {
+            if (state.jobId.equals(jobId)
+                    && state.platform.equalsIgnoreCase(platform)
+                    && !state.isTerminal()) {
+                throw new IllegalStateException(
+                        "A " + platform + " fetch is already running for this upload. Please wait or cancel it first."
+                );
+            }
+        }
+    }
 
     /**
      * Returns true when any platform fetch task is currently queued or running.
@@ -73,6 +186,10 @@ public class PlatformQueueService {
         this.codeChefClient = codeChefClient;
         this.jobStorageService = jobStorageService;
         this.properties = properties;
+        int maxActive = Math.max(1, properties.getMaxActiveJobs());
+        this.codeforcesPool = new PlatformPool(maxActive);
+        this.leetcodePool = new PlatformPool(maxActive);
+        this.codechefPool = new PlatformPool(maxActive);
     }
 
     /**
@@ -100,6 +217,7 @@ public class PlatformQueueService {
             LocalDate endDate,
             List<UnifiedStudent> students
     ) {
+        ensureNoActiveJobForUserAndPlatform(jobId, "Codeforces");
         String taskId = UUID.randomUUID().toString().replace("-", "");
         String featureType = startDate.equals(endDate) ? "DATE" : "RANGE";
         String label = startDate.equals(endDate)
@@ -111,7 +229,7 @@ public class PlatformQueueService {
         );
         tasks.put(taskId, state);
 
-        state.setFuture(codeforcesExecutor.submit(() -> runSingleModeStudentTask(state, students, null, student -> {
+        state.setFuture(codeforcesPool.submit(taskId, () -> runSingleModeStudentTask(state, students, null, student -> {
             String handle = student.getUsernames().getOrDefault("Codeforces", "");
             return codeforcesClient.fetchSolvedInIstRange(
                     startDate,
@@ -184,6 +302,7 @@ public class PlatformQueueService {
                 ? first.displayTitle()
                 : sorted.size() + " contests";
 
+        ensureNoActiveJobForUserAndPlatform(jobId, platform);
         String taskId = UUID.randomUUID().toString().replace("-", "");
         TaskState state = new TaskState(
                 taskId, jobId, platform, "CONTEST", primaryContestId, first.contestKey(),
@@ -196,21 +315,31 @@ public class PlatformQueueService {
             targetsByReg.put(s.getRegisterNumber(), sorted);
         }
 
-        state.setFuture(submitPlatformTask(platform, () -> runMultiContestTask(state, students, targetsByReg)));
-        return state.snapshot();
+        state.setFuture(poolFor(platform).submit(taskId, () -> runMultiContestTask(state, students, targetsByReg)));
+        return snapshotWithQueuePos(state);
     }
 
     /**
-     * Submits work to the single-thread queue for the given platform so platforms run in parallel without shared locks.
+     * Submits work to the bounded multi-user worker pool for the given platform.
      */
     public Future<?> submitPlatformTask(String platform, Runnable work) {
-        if ("Codeforces".equals(platform)) {
-            return codeforcesExecutor.submit(work);
-        } else if ("LeetCode".equals(platform)) {
-            return leetcodeExecutor.submit(work);
-        } else {
-            return codechefExecutor.submit(work);
+        return poolFor(platform).submit(UUID.randomUUID().toString(), work);
+    }
+
+    private FetchTaskStatus snapshotWithQueuePos(TaskState state) {
+        FetchTaskStatus snap = state.snapshot();
+        int qPos = ("QUEUED".equals(snap.status())) ? poolFor(state.platform).queuePositionOf(state.taskId) : 0;
+        if (qPos == snap.queuePosition()) {
+            return snap;
         }
+        return new FetchTaskStatus(
+                snap.taskId(), snap.jobId(), snap.platform(), snap.featureType(), snap.status(),
+                snap.completed(), snap.blockedCount(), snap.retryableCount(), snap.total(),
+                snap.currentStudent(), snap.contestId(), snap.contestName(), snap.contestDate(),
+                snap.endDate(), snap.results(), snap.errorMessage(), snap.contests(),
+                snap.contestsProcessed(), snap.contestsTotal(), snap.resultsByContest(),
+                snap.etaSeconds(), qPos
+        );
     }
 
     /**
@@ -296,7 +425,7 @@ public class PlatformQueueService {
 
         LocalDate start = LocalDate.parse(prev.contestDate);
         LocalDate end = prev.endDate != null && !prev.endDate.isBlank() ? LocalDate.parse(prev.endDate) : start;
-        retryState.setFuture(codeforcesExecutor.submit(() -> runSingleModeStudentTask(retryState, retryStudents, baseByReg, student ->
+        retryState.setFuture(codeforcesPool.submit(retryTaskId, () -> runSingleModeStudentTask(retryState, retryStudents, baseByReg, student ->
                 codeforcesClient.fetchSolvedInIstRange(
                         start,
                         end,
@@ -318,7 +447,7 @@ public class PlatformQueueService {
             return null;
         }
         state.markPolled();
-        FetchTaskStatus snapshot = state.snapshot();
+        FetchTaskStatus snapshot = snapshotWithQueuePos(state);
         if (state.isTerminal()) {
             state.markDeliveredIfNeeded();
         }
@@ -363,6 +492,7 @@ public class PlatformQueueService {
         tasks.entrySet().removeIf(entry -> {
             TaskState state = entry.getValue();
             if (state.jobId.equals(jobId)) {
+                poolFor(state.platform).cancelWaiting(state.taskId);
                 state.cancel();
                 return true;
             }
@@ -401,9 +531,9 @@ public class PlatformQueueService {
 
     @PreDestroy
     public void shutdown() {
-        codeforcesExecutor.shutdownNow();
-        leetcodeExecutor.shutdownNow();
-        codechefExecutor.shutdownNow();
+        codeforcesPool.shutdown();
+        leetcodePool.shutdown();
+        codechefPool.shutdown();
     }
 
     private void runMultiContestTask(

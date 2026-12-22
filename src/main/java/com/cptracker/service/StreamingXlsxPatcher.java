@@ -208,6 +208,7 @@ public class StreamingXlsxPatcher {
         Set<Integer> occupiedCols = new HashSet<>();
         Set<Integer> hiddenCols = new HashSet<>();
         Set<Integer> sharedFormulaCols = new HashSet<>();
+        Map<Integer, String> existingColWidths = new HashMap<>();
         List<int[]> existingColRanges = new ArrayList<>();
         List<MergeRect> merges = new ArrayList<>();
         // Small header rows (0..9) for header detection & duplicate checks
@@ -215,11 +216,19 @@ public class StreamingXlsxPatcher {
         Map<Integer, Map<Integer, String>> headerRowStyles = new HashMap<>();
         // Per-row student identity cells: row0 -> col -> text
         Map<Integer, Map<Integer, String>> rowIdentity = new HashMap<>();
+        // Per-column sample non-hyperlink styles for accurate reuse from previous attendance/count cols
+        Map<Integer, String> yesStyleByCol = new HashMap<>();
+        Map<Integer, String> noStyleByCol = new HashMap<>();
+        Map<Integer, String> countDataStyleByCol = new HashMap<>();
         // Track sample style indices from existing cells
         String yesStyle = null;
         String noStyle = null;
         String dataStyle = null;
+        String errorStyle = null;
         String headerStyle = null;
+        String topHeaderStyle = null;
+        String attHeaderStyle = null;
+        String countHeaderStyle = null;
     }
 
     private static XMLInputFactory createSafeInputFactory() {
@@ -254,6 +263,7 @@ public class StreamingXlsxPatcher {
             Map<String, String> rels = parseWorkbookRels(zip, xmlIn);
             Map<String, String> sheetNameToPath = parseWorkbookSheets(zip, xmlIn, rels);
             List<String> sharedStrings = loadSharedStringsIfPresent(zip, xmlIn);
+            Set<String> hyperlinkStyles = loadHyperlinkStyleIndexes(zip, xmlIn);
 
             Map<String, SheetPlan> plansByEntryPath = new LinkedHashMap<>();
             for (ExcelWriterService.PlatformTaskPair pair : pairs) {
@@ -274,7 +284,7 @@ public class StreamingXlsxPatcher {
                 }
 
                 SheetPlan plan = scanAndPlanSheet(
-                        zip, sheetEntry, xmlIn, sharedStrings,
+                        zip, sheetEntry, xmlIn, sharedStrings, hyperlinkStyles,
                         platform, matchedSheetName, entryPath, pair.task(),
                         overwriteDuplicates, skippedContests, warnings
                 );
@@ -343,6 +353,7 @@ public class StreamingXlsxPatcher {
             ZipEntry entry,
             XMLInputFactory xmlIn,
             List<String> sharedStrings,
+            Set<String> hyperlinkStyles,
             String platform,
             String sheetName,
             String entryPath,
@@ -385,8 +396,14 @@ public class StreamingXlsxPatcher {
                             int min = parseIntAttr(r, "min", -1);
                             int max = parseIntAttr(r, "max", -1);
                             String hidden = r.getAttributeValue(null, "hidden");
+                            String widthStr = r.getAttributeValue(null, "width");
                             if (min > 0 && max >= min) {
                                 state.existingColRanges.add(new int[]{min, max});
+                                if (widthStr != null && !widthStr.isBlank()) {
+                                    for (int c = min - 1; c <= max - 1 && c <= 500; c++) {
+                                        state.existingColWidths.put(c, widthStr.trim());
+                                    }
+                                }
                                 if ("1".equals(hidden) || "true".equalsIgnoreCase(hidden)) {
                                     for (int c = min - 1; c <= max - 1; c++) {
                                         state.hiddenCols.add(c);
@@ -484,12 +501,20 @@ public class StreamingXlsxPatcher {
                                             .computeIfAbsent(curRow0, ignored -> new HashMap<>())
                                             .put(curCol0, resolved != null ? resolved.trim() : "");
                                 }
-                                if (curStyle != null && resolved != null) {
+                                if (curStyle != null && resolved != null && !hyperlinkStyles.contains(curStyle)) {
                                     String trimmed = resolved.trim();
-                                    if (state.yesStyle == null && "Yes".equalsIgnoreCase(trimmed)) {
-                                        state.yesStyle = curStyle;
-                                    } else if (state.noStyle == null && "No".equalsIgnoreCase(trimmed)) {
-                                        state.noStyle = curStyle;
+                                    if ("Yes".equalsIgnoreCase(trimmed)) {
+                                        state.yesStyleByCol.putIfAbsent(curCol0, curStyle);
+                                        if (state.yesStyle == null) {
+                                            state.yesStyle = curStyle;
+                                        }
+                                    } else if ("No".equalsIgnoreCase(trimmed)) {
+                                        state.noStyleByCol.putIfAbsent(curCol0, curStyle);
+                                        if (state.noStyle == null) {
+                                            state.noStyle = curStyle;
+                                        }
+                                    } else if ("NA".equalsIgnoreCase(trimmed) || tryParseInt(trimmed) != null) {
+                                        state.countDataStyleByCol.putIfAbsent(curCol0, curStyle);
                                     }
                                 }
                             }
@@ -523,21 +548,63 @@ public class StreamingXlsxPatcher {
         int nameIdx = headerMatch[2];
         int userIdx = headerMatch[3];
 
-        // Pick reusable style indexes from the existing sheet (styles.xml is NEVER rewritten)
-        Map<Integer, String> hStyles = state.headerRowStyles.getOrDefault(headerRowIdx, Map.of());
-        state.headerStyle = hStyles.getOrDefault(userIdx, hStyles.values().stream().findFirst().orElse(null));
-        if (state.dataStyle == null) {
-            // Try grabbing a style from headerRowIdx + 1..3 in the header scan window
-            for (int r0 = headerRowIdx + 1; r0 < MAX_HEADER_SCAN_ROWS; r0++) {
-                Map<Integer, String> rowStyles = state.headerRowStyles.get(r0);
-                if (rowStyles != null && rowStyles.containsKey(userIdx)) {
-                    state.dataStyle = rowStyles.get(userIdx);
-                    break;
-                }
+        // Pick reusable NON-HYPERLINK style indexes from the rightmost previous attendance & count columns
+        // (never mutate styles.xml and never reuse blue/underlined handle-column hyperlink styles).
+        int prevAttCol = -1;
+        int prevCountCol = -1;
+        Map<Integer, String> headerVals = state.headerRowValues.getOrDefault(headerRowIdx, Map.of());
+        for (Map.Entry<Integer, String> e : headerVals.entrySet()) {
+            String norm = normalizeHeader(e.getValue());
+            if (norm.contains("attended") && e.getKey() > prevAttCol) {
+                prevAttCol = e.getKey();
+            } else if (norm.contains("solved") && e.getKey() > prevCountCol) {
+                prevCountCol = e.getKey();
             }
         }
+        Map<Integer, String> hStyles = state.headerRowStyles.getOrDefault(headerRowIdx, Map.of());
+        Map<Integer, String> topStyles = headerRowIdx >= 1
+                ? state.headerRowStyles.getOrDefault(headerRowIdx - 1, Map.of())
+                : Map.of();
+
+        state.attHeaderStyle = firstNonHyperlink(
+                hStyles.get(prevAttCol),
+                hStyles.get(regIdx),
+                hStyles.get(nameIdx),
+                firstNonHyperlinkIn(hStyles.values(), hyperlinkStyles),
+                hyperlinkStyles
+        );
+        state.countHeaderStyle = firstNonHyperlink(
+                hStyles.get(prevCountCol),
+                state.attHeaderStyle,
+                hyperlinkStyles
+        );
+        state.topHeaderStyle = firstNonHyperlink(
+                topStyles.get(prevAttCol),
+                topStyles.get(prevCountCol),
+                firstNonHyperlinkIn(topStyles.values(), hyperlinkStyles),
+                state.attHeaderStyle,
+                hyperlinkStyles
+        );
+        state.headerStyle = state.attHeaderStyle;
+
+        // Data style: prefer rightmost count column's clean non-hyperlink style, then reg/name columns
+        state.dataStyle = firstNonHyperlink(
+                state.countDataStyleByCol.get(prevCountCol),
+                firstNonHyperlinkIn(state.countDataStyleByCol.values(), hyperlinkStyles),
+                state.headerRowStyles.getOrDefault(headerRowIdx + 1, Map.of()).get(regIdx),
+                state.headerRowStyles.getOrDefault(headerRowIdx + 1, Map.of()).get(nameIdx),
+                hyperlinkStyles
+        );
         if (state.dataStyle == null) {
             state.dataStyle = state.headerStyle;
+        }
+
+        // Yes / No fills: prefer rightmost previous attendance column so exact green/red-pink fills match
+        if (prevAttCol >= 0 && state.yesStyleByCol.containsKey(prevAttCol)) {
+            state.yesStyle = state.yesStyleByCol.get(prevAttCol);
+        }
+        if (prevAttCol >= 0 && state.noStyleByCol.containsKey(prevAttCol)) {
+            state.noStyle = state.noStyleByCol.get(prevAttCol);
         }
         if (state.yesStyle == null) {
             state.yesStyle = state.dataStyle;
@@ -545,6 +612,7 @@ public class StreamingXlsxPatcher {
         if (state.noStyle == null) {
             state.noStyle = state.dataStyle;
         }
+        state.errorStyle = state.noStyle != null ? state.noStyle : state.dataStyle;
 
         boolean isContest = "CONTEST".equalsIgnoreCase(task.featureType());
         Set<Integer> reservedCols = new HashSet<>(state.occupiedCols);
@@ -595,17 +663,17 @@ public class StreamingXlsxPatcher {
                 addedCols += 2;
                 maxFinalCol = Math.max(maxFinalCol, startCol + 1);
 
-                // Headers
+                // Headers (copy exact styles from previous attendance/count columns)
                 if (headerRowIdx >= 1) {
-                    addCell(newCellsByRow0, headerRowIdx - 1, startCol, state.headerStyle, false, spec.topLabel());
-                    addCell(newCellsByRow0, headerRowIdx - 1, startCol + 1, state.headerStyle, false, "");
+                    addCell(newCellsByRow0, headerRowIdx - 1, startCol, state.topHeaderStyle, false, spec.topLabel());
+                    addCell(newCellsByRow0, headerRowIdx - 1, startCol + 1, state.topHeaderStyle, false, "");
                     newMerges.add(new MergeRect(headerRowIdx - 1, startCol, headerRowIdx - 1, startCol + 1));
 
-                    addCell(newCellsByRow0, headerRowIdx, startCol, state.headerStyle, false, "ATTENDED\nYES / NO");
-                    addCell(newCellsByRow0, headerRowIdx, startCol + 1, state.headerStyle, false, "NO OF\nPROBLEMS\nSOLVED");
+                    addCell(newCellsByRow0, headerRowIdx, startCol, state.attHeaderStyle, false, "ATTENDED\nYES / NO");
+                    addCell(newCellsByRow0, headerRowIdx, startCol + 1, state.countHeaderStyle, false, "NO OF\nPROBLEMS\nSOLVED");
                 } else {
-                    addCell(newCellsByRow0, 0, startCol, state.headerStyle, false, spec.attended());
-                    addCell(newCellsByRow0, 0, startCol + 1, state.headerStyle, false, spec.solved());
+                    addCell(newCellsByRow0, 0, startCol, state.attHeaderStyle, false, spec.attended());
+                    addCell(newCellsByRow0, 0, startCol + 1, state.countHeaderStyle, false, spec.solved());
                 }
 
                 // Student rows
@@ -630,20 +698,31 @@ public class StreamingXlsxPatcher {
                     }
                     ContestStudentResult res = byRegNo.get(normalizeKey(regNo));
                     if (res == null) {
-                        addCell(newCellsByRow0, r0, startCol, state.noStyle, false, "Error");
-                        addCell(newCellsByRow0, r0, startCol + 1, state.noStyle, false, "Error");
+                        addCell(newCellsByRow0, r0, startCol, state.errorStyle, false, "Error");
+                        addCell(newCellsByRow0, r0, startCol + 1, state.errorStyle, false, "Error");
                     } else {
-                        String attStyle = "Yes".equalsIgnoreCase(res.attended())
-                                ? state.yesStyle
-                                : ("No".equalsIgnoreCase(res.attended()) ? state.noStyle : state.dataStyle);
-                        addCell(newCellsByRow0, r0, startCol, attStyle, false, res.attended());
+                        String attendedVal = res.attended() != null ? res.attended() : "Error";
+                        boolean isYes = "Yes".equalsIgnoreCase(attendedVal);
+                        boolean isNo = "No".equalsIgnoreCase(attendedVal);
+                        boolean isAttError = !isYes && !isNo
+                                && !"Incomplete".equalsIgnoreCase(attendedVal)
+                                && !"Pending".equalsIgnoreCase(attendedVal);
+                        String attStyle = isYes ? state.yesStyle
+                                : (isNo ? state.noStyle : (isAttError ? state.errorStyle : state.dataStyle));
+                        addCell(newCellsByRow0, r0, startCol, attStyle, false, attendedVal);
 
-                        Integer solvedInt = tryParseInt(res.problemsSolved());
-                        if (solvedInt != null) {
-                            addCell(newCellsByRow0, r0, startCol + 1, state.dataStyle, true, String.valueOf(solvedInt));
+                        if (isNo) {
+                            // Match older columns: write "NA" in the count column when student did not attend.
+                            addCell(newCellsByRow0, r0, startCol + 1, state.dataStyle, false, "NA");
                         } else {
-                            String val = res.problemsSolved() != null ? res.problemsSolved() : "Error";
-                            addCell(newCellsByRow0, r0, startCol + 1, state.dataStyle, false, val);
+                            Integer solvedInt = tryParseInt(res.problemsSolved());
+                            if (solvedInt != null) {
+                                addCell(newCellsByRow0, r0, startCol + 1, state.dataStyle, true, String.valueOf(solvedInt));
+                            } else {
+                                String val = res.problemsSolved() != null ? res.problemsSolved() : "Error";
+                                String sStyle = "Error".equalsIgnoreCase(val) ? state.errorStyle : state.dataStyle;
+                                addCell(newCellsByRow0, r0, startCol + 1, sStyle, false, val);
+                            }
                         }
                     }
                     maxFinalRow = Math.max(maxFinalRow, r0);
@@ -1098,6 +1177,124 @@ public class StreamingXlsxPatcher {
             r.close();
         }
         return list;
+    }
+
+    /**
+     * Reads xl/styles.xml read-only to identify cellXfs style indexes whose font has underline
+     * or a hyperlink blue colour, so newly written cells never accidentally inherit link styling.
+     * Never modifies styles.xml.
+     */
+    private Set<String> loadHyperlinkStyleIndexes(ZipFile zip, XMLInputFactory xmlIn) {
+        ZipEntry stylesEntry = zip.getEntry("xl/styles.xml");
+        if (stylesEntry == null || stylesEntry.getSize() > 5 * 1024 * 1024) {
+            return Set.of();
+        }
+        Set<String> hyperlinkStyles = new HashSet<>();
+        try (InputStream in = new BufferedInputStream(zip.getInputStream(stylesEntry))) {
+            XMLStreamReader r = xmlIn.createXMLStreamReader(in);
+            boolean inFonts = false;
+            boolean inFont = false;
+            boolean inCellXfs = false;
+            int fontIdx = -1;
+            int xfIdx = -1;
+            Set<Integer> hyperlinkFonts = new HashSet<>();
+            boolean curFontUnderline = false;
+            boolean curFontLinkBlue = false;
+
+            while (r.hasNext()) {
+                int ev = r.next();
+                if (ev == XMLStreamConstants.START_ELEMENT) {
+                    String local = r.getLocalName();
+                    if ("fonts".equals(local)) {
+                        inFonts = true;
+                        fontIdx = -1;
+                    } else if (inFonts && "font".equals(local)) {
+                        inFont = true;
+                        fontIdx++;
+                        curFontUnderline = false;
+                        curFontLinkBlue = false;
+                    } else if (inFont && "u".equals(local)) {
+                        String uVal = r.getAttributeValue(null, "val");
+                        if (!"none".equalsIgnoreCase(uVal)) {
+                            curFontUnderline = true;
+                        }
+                    } else if (inFont && "color".equals(local)) {
+                        String rgb = r.getAttributeValue(null, "rgb");
+                        if (rgb != null && isHyperlinkBlueRgb(rgb)) {
+                            curFontLinkBlue = true;
+                        }
+                    } else if ("cellXfs".equals(local)) {
+                        inCellXfs = true;
+                        xfIdx = -1;
+                    } else if (inCellXfs && "xf".equals(local)) {
+                        xfIdx++;
+                        int fid = parseIntAttr(r, "fontId", -1);
+                        if (hyperlinkFonts.contains(fid)) {
+                            hyperlinkStyles.add(String.valueOf(xfIdx));
+                        }
+                    }
+                } else if (ev == XMLStreamConstants.END_ELEMENT) {
+                    String local = r.getLocalName();
+                    if ("font".equals(local) && inFont) {
+                        if (curFontUnderline || curFontLinkBlue) {
+                            hyperlinkFonts.add(fontIdx);
+                        }
+                        inFont = false;
+                    } else if ("fonts".equals(local)) {
+                        inFonts = false;
+                    } else if ("cellXfs".equals(local)) {
+                        inCellXfs = false;
+                    }
+                }
+            }
+            r.close();
+        } catch (Exception ignored) {
+            return Set.of();
+        }
+        return hyperlinkStyles;
+    }
+
+    private static boolean isHyperlinkBlueRgb(String rawRgb) {
+        String s = rawRgb.trim().toUpperCase(Locale.ROOT);
+        if (s.length() == 8) {
+            s = s.substring(2);
+        }
+        return "0000FF".equals(s) || "0563C1".equals(s) || "1155CC".equals(s)
+                || "467886".equals(s) || "0066CC".equals(s) || "0000EE".equals(s);
+    }
+
+    private static String firstNonHyperlink(
+            String c1, String c2, String c3, String c4, Set<String> hyperlinkStyles
+    ) {
+        for (String c : new String[]{c1, c2, c3, c4}) {
+            if (c != null && !c.isEmpty() && !hyperlinkStyles.contains(c)) {
+                return c;
+            }
+        }
+        return null;
+    }
+
+    private static String firstNonHyperlink(
+            String c1, String c2, String c3, Set<String> hyperlinkStyles
+    ) {
+        return firstNonHyperlink(c1, c2, c3, null, hyperlinkStyles);
+    }
+
+    private static String firstNonHyperlink(
+            String c1, String c2, Set<String> hyperlinkStyles
+    ) {
+        return firstNonHyperlink(c1, c2, null, null, hyperlinkStyles);
+    }
+
+    private static String firstNonHyperlinkIn(
+            java.util.Collection<String> candidates, Set<String> hyperlinkStyles
+    ) {
+        for (String c : candidates) {
+            if (c != null && !c.isEmpty() && !hyperlinkStyles.contains(c)) {
+                return c;
+            }
+        }
+        return null;
     }
 
     private String findMatchingSheetName(Set<String> sheetNames, String platform) {

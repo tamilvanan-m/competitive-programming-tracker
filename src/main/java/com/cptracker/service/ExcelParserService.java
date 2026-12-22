@@ -11,10 +11,17 @@ import org.apache.poi.ss.usermodel.DataFormatter;
 import org.apache.poi.ss.usermodel.Row;
 import org.apache.poi.ss.usermodel.Sheet;
 import org.apache.poi.xssf.usermodel.XSSFWorkbook;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.stereotype.Service;
 
+import javax.xml.stream.XMLInputFactory;
+import javax.xml.stream.XMLStreamConstants;
+import javax.xml.stream.XMLStreamReader;
+import java.io.BufferedInputStream;
 import java.io.IOException;
 import java.io.InputStream;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
@@ -33,6 +40,9 @@ import java.util.zip.ZipFile;
  */
 @Service
 public class ExcelParserService {
+
+    private static final Logger log = LoggerFactory.getLogger(ExcelParserService.class);
+    private static final String REL_NS = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
 
     public static final List<String> SUPPORTED_PLATFORMS = List.of("Codeforces", "LeetCode", "CodeChef");
     public static final List<String> REQUIRED_COLUMNS = List.of("Register Number", "Name", "Username");
@@ -56,12 +66,154 @@ public class ExcelParserService {
 
     /**
      * Validates and parses the selected sheets from an uploaded .xlsx file.
+     * Uses a single-pass streaming StAX parser that opens the ZIP only once, reads only the
+     * requested platform sheets (ignoring all other tabs and empty formatted cells/columns),
+     * and never loads XSSFWorkbook into heap.
      */
     public ParseResult parse(String jobId, String originalFilename, Path filePath, List<String> selectedPlatforms) {
         if (selectedPlatforms == null || selectedPlatforms.isEmpty()) {
             throw new ExcelValidationException("Please select at least one platform.");
         }
+        if (originalFilename == null || !originalFilename.toLowerCase(Locale.ROOT).endsWith(".xlsx")) {
+            throw new ExcelValidationException("Only .xlsx Excel files are allowed.");
+        }
 
+        long tStart = System.nanoTime();
+        try {
+            long size = Files.size(filePath);
+            if (size == 0) {
+                throw new ExcelValidationException("Uploaded file is empty.");
+            }
+            if (size > properties.getMaxFileSizeBytes()) {
+                long maxMb = properties.getMaxFileSizeBytes() / (1024L * 1024L);
+                throw new ExcelValidationException("File exceeds the " + maxMb + " MB size limit.");
+            }
+        } catch (ExcelValidationException ex) {
+            throw ex;
+        } catch (IOException ex) {
+            throw new ExcelValidationException("Unable to inspect uploaded file size.");
+        }
+
+        try {
+            ParseResult streamingResult = parseStreamingSinglePass(jobId, originalFilename, filePath, selectedPlatforms, tStart);
+            if (streamingResult != null) {
+                return streamingResult;
+            }
+        } catch (ExcelValidationException ex) {
+            throw ex;
+        } catch (Exception ex) {
+            log.warn("Streaming preview parse fell back to POI ({})", ex.getMessage());
+        }
+
+        return parseWithPoiFallback(jobId, originalFilename, filePath, selectedPlatforms, tStart);
+    }
+
+    private ParseResult parseStreamingSinglePass(
+            String jobId,
+            String originalFilename,
+            Path filePath,
+            List<String> selectedPlatforms,
+            long tStart
+    ) throws Exception {
+        XMLInputFactory xmlIn = XMLInputFactory.newInstance();
+        xmlIn.setProperty(XMLInputFactory.SUPPORT_DTD, false);
+        xmlIn.setProperty(XMLInputFactory.IS_SUPPORTING_EXTERNAL_ENTITIES, false);
+        xmlIn.setProperty(XMLInputFactory.IS_COALESCING, true);
+
+        try (ZipFile zip = new ZipFile(filePath.toFile(), StandardCharsets.UTF_8)) {
+            if (zip.getEntry("xl/workbook.xml") == null) {
+                throw new ExcelValidationException("Uploaded file is not a valid Excel (.xlsx) workbook.");
+            }
+            if (zip.getEntry("xl/vbaProject.bin") != null) {
+                throw new ExcelValidationException("Macro-enabled workbooks are not allowed. Please save as standard .xlsx.");
+            }
+            long tZip = System.nanoTime();
+
+            Map<String, String> rels = readWorkbookRelsStreaming(zip, xmlIn);
+            Map<String, String> sheetNameToPath = readWorkbookSheetsStreaming(zip, xmlIn, rels);
+            List<String> sharedStrings = readSharedStringsStreaming(zip, xmlIn);
+            long tMeta = System.nanoTime();
+
+            Map<String, String> platformSheetPath = new LinkedHashMap<>();
+            List<String> missingDedicated = new ArrayList<>();
+            for (String platform : selectedPlatforms) {
+                String matchedName = findMatchingSheetNameStreaming(sheetNameToPath.keySet(), platform);
+                if (matchedName != null) {
+                    platformSheetPath.put(platform, sheetNameToPath.get(matchedName));
+                } else {
+                    missingDedicated.add(platform);
+                }
+            }
+            // Fall back to POI only if a general multi-platform sheet layout needs resolving
+            if (!missingDedicated.isEmpty()) {
+                return null;
+            }
+
+            Map<String, UnifiedStudent> studentsByKey = new LinkedHashMap<>();
+            Map<String, Integer> sheetCounts = new LinkedHashMap<>();
+            List<String> warnings = new ArrayList<>();
+            int totalRows = 0;
+
+            for (String platform : selectedPlatforms) {
+                String entryPath = platformSheetPath.get(platform);
+                ZipEntry entry = zip.getEntry(entryPath);
+                if (entry == null) {
+                    return null;
+                }
+                List<SheetRow> rows = parseSheetRowsStreaming(zip, entry, xmlIn, sharedStrings, platform, warnings);
+                totalRows += rows.size();
+                if (totalRows > properties.getMaxTotalRows()) {
+                    throw new ExcelValidationException(
+                            "Total student rows across selected sheets exceeds " + properties.getMaxTotalRows() + "."
+                    );
+                }
+                sheetCounts.put(platform, rows.size());
+
+                for (SheetRow row : rows) {
+                    String regKey = normalizeKey(row.registerNumber());
+                    UnifiedStudent student = studentsByKey.computeIfAbsent(
+                            regKey,
+                            ignored -> new UnifiedStudent(
+                                    row.registerNumber(),
+                                    row.name().isEmpty() ? "(Missing Name)" : row.name()
+                            )
+                    );
+                    student.getUsernames().put(platform, row.username());
+                    if (!row.name().isEmpty()) {
+                        student.getNamesByPlatform().put(platform, row.name());
+                        if ("(Missing Name)".equals(student.getDisplayName())) {
+                            student.setDisplayName(row.name());
+                        }
+                    }
+                }
+            }
+
+            List<UnifiedStudent> students = new ArrayList<>(studentsByKey.values());
+            checkCrossSheetConsistency(students, selectedPlatforms, warnings);
+            long tEnd = System.nanoTime();
+            long heapMb = (Runtime.getRuntime().totalMemory() - Runtime.getRuntime().freeMemory()) / (1024L * 1024L);
+            log.info("Preview streaming parse: zipOpen={}ms meta+sst={}ms sheets={}ms total={}ms students={} heap={}MB",
+                    (tZip - tStart) / 1_000_000L,
+                    (tMeta - tZip) / 1_000_000L,
+                    (tEnd - tMeta) / 1_000_000L,
+                    (tEnd - tStart) / 1_000_000L,
+                    students.size(),
+                    heapMb);
+            return new ParseResult(jobId, originalFilename, selectedPlatforms, students, sheetCounts, warnings);
+        } catch (IOException ex) {
+            throw new ExcelValidationException(
+                    "Invalid .xlsx file. Please upload a real Excel (.xlsx) workbook, not .xls or .csv."
+            );
+        }
+    }
+
+    private ParseResult parseWithPoiFallback(
+            String jobId,
+            String originalFilename,
+            Path filePath,
+            List<String> selectedPlatforms,
+            long tStart
+    ) {
         validateXlsxFile(originalFilename, filePath);
 
         try (OPCPackage pkg = OPCPackage.open(filePath.toFile(), PackageAccess.READ);
@@ -110,7 +262,8 @@ public class ExcelParserService {
 
             List<UnifiedStudent> students = new ArrayList<>(studentsByKey.values());
             checkCrossSheetConsistency(students, selectedPlatforms, warnings);
-
+            log.info("Preview POI fallback parse: total={}ms students={}",
+                    (System.nanoTime() - tStart) / 1_000_000L, students.size());
             return new ParseResult(jobId, originalFilename, selectedPlatforms, students, sheetCounts, warnings);
         } catch (ExcelValidationException ex) {
             throw ex;
@@ -118,6 +271,254 @@ public class ExcelParserService {
             throw new ExcelValidationException(
                     "Could not read the uploaded .xlsx workbook. Please verify it is a valid Excel (.xlsx) file."
             );
+        }
+    }
+
+    private Map<String, String> readWorkbookRelsStreaming(ZipFile zip, XMLInputFactory xmlIn) throws Exception {
+        ZipEntry rels = zip.getEntry("xl/_rels/workbook.xml.rels");
+        if (rels == null) {
+            throw new ExcelValidationException("Uploaded file is not a valid Excel (.xlsx) workbook.");
+        }
+        Map<String, String> map = new HashMap<>();
+        try (InputStream in = new BufferedInputStream(zip.getInputStream(rels))) {
+            XMLStreamReader r = xmlIn.createXMLStreamReader(in);
+            while (r.hasNext()) {
+                if (r.next() == XMLStreamConstants.START_ELEMENT && "Relationship".equals(r.getLocalName())) {
+                    String id = r.getAttributeValue(null, "Id");
+                    String target = r.getAttributeValue(null, "Target");
+                    if (id != null && target != null) {
+                        String norm = target.startsWith("/") ? target.substring(1)
+                                : (target.startsWith("xl/") ? target : "xl/" + target);
+                        map.put(id, norm);
+                    }
+                }
+            }
+            r.close();
+        }
+        return map;
+    }
+
+    private Map<String, String> readWorkbookSheetsStreaming(
+            ZipFile zip, XMLInputFactory xmlIn, Map<String, String> rels
+    ) throws Exception {
+        Map<String, String> sheets = new LinkedHashMap<>();
+        try (InputStream in = new BufferedInputStream(zip.getInputStream(zip.getEntry("xl/workbook.xml")))) {
+            XMLStreamReader r = xmlIn.createXMLStreamReader(in);
+            while (r.hasNext()) {
+                if (r.next() == XMLStreamConstants.START_ELEMENT && "sheet".equals(r.getLocalName())) {
+                    String name = r.getAttributeValue(null, "name");
+                    String rId = r.getAttributeValue(REL_NS, "id");
+                    if (name != null && rId != null && rels.containsKey(rId)) {
+                        sheets.put(name, rels.get(rId));
+                    }
+                }
+            }
+            r.close();
+        }
+        return sheets;
+    }
+
+    private List<String> readSharedStringsStreaming(ZipFile zip, XMLInputFactory xmlIn) throws Exception {
+        ZipEntry sst = zip.getEntry("xl/sharedStrings.xml");
+        if (sst == null) {
+            return List.of();
+        }
+        List<String> list = new ArrayList<>();
+        try (InputStream in = new BufferedInputStream(zip.getInputStream(sst))) {
+            XMLStreamReader r = xmlIn.createXMLStreamReader(in);
+            boolean inSi = false;
+            boolean inT = false;
+            StringBuilder sb = new StringBuilder();
+            while (r.hasNext()) {
+                int ev = r.next();
+                if (ev == XMLStreamConstants.START_ELEMENT) {
+                    String local = r.getLocalName();
+                    if ("si".equals(local)) {
+                        inSi = true;
+                        sb.setLength(0);
+                    } else if (inSi && "t".equals(local)) {
+                        inT = true;
+                    }
+                } else if ((ev == XMLStreamConstants.CHARACTERS || ev == XMLStreamConstants.CDATA) && inT) {
+                    sb.append(r.getText());
+                } else if (ev == XMLStreamConstants.END_ELEMENT) {
+                    String local = r.getLocalName();
+                    if ("t".equals(local)) {
+                        inT = false;
+                    } else if ("si".equals(local)) {
+                        list.add(sb.toString());
+                        inSi = false;
+                    }
+                }
+            }
+            r.close();
+        }
+        return list;
+    }
+
+    private String findMatchingSheetNameStreaming(Set<String> sheetNames, String platform) {
+        String target = platform.toLowerCase(Locale.ROOT);
+        for (String name : sheetNames) {
+            if (name.trim().toLowerCase(Locale.ROOT).equals(target)) {
+                return name;
+            }
+        }
+        for (String name : sheetNames) {
+            if (name.toLowerCase(Locale.ROOT).contains(target)) {
+                return name;
+            }
+        }
+        return null;
+    }
+
+    private List<SheetRow> parseSheetRowsStreaming(
+            ZipFile zip,
+            ZipEntry entry,
+            XMLInputFactory xmlIn,
+            List<String> sharedStrings,
+            String platform,
+            List<String> warnings
+    ) throws Exception {
+        String platformLower = platform.toLowerCase(Locale.ROOT);
+        int headerRow0 = -1;
+        int regIdx = -1;
+        int nameIdx = -1;
+        int userIdx = -1;
+        List<SheetRow> rows = new ArrayList<>();
+        Set<String> seenRegs = new HashSet<>();
+        int emptyStreak = 0;
+
+        try (InputStream in = new BufferedInputStream(zip.getInputStream(entry))) {
+            XMLStreamReader r = xmlIn.createXMLStreamReader(in);
+            int curRow0 = -1;
+            int curCol0 = -1;
+            String curType = null;
+            boolean inV = false;
+            boolean inInlineT = false;
+            StringBuilder buf = new StringBuilder();
+            Map<Integer, String> rowCells = new HashMap<>();
+
+            while (r.hasNext()) {
+                int ev = r.next();
+                if (ev == XMLStreamConstants.START_ELEMENT) {
+                    String local = r.getLocalName();
+                    if ("row".equals(local)) {
+                        String rAttr = r.getAttributeValue(null, "r");
+                        curRow0 = rAttr != null ? (Integer.parseInt(rAttr.trim()) - 1) : (curRow0 + 1);
+                        curCol0 = -1;
+                        rowCells.clear();
+                    } else if ("c".equals(local)) {
+                        String ref = r.getAttributeValue(null, "r");
+                        if (ref != null) {
+                            StreamingXlsxPatcher.CellRef parsed = StreamingXlsxPatcher.parseCellRef(ref);
+                            curCol0 = parsed != null ? parsed.col0() : (curCol0 + 1);
+                        } else {
+                            curCol0++;
+                        }
+                        curType = r.getAttributeValue(null, "t");
+                        buf.setLength(0);
+                    } else if ("v".equals(local)) {
+                        inV = true;
+                        buf.setLength(0);
+                    } else if ("t".equals(local) && "inlineStr".equals(curType)) {
+                        inInlineT = true;
+                    }
+                } else if ((ev == XMLStreamConstants.CHARACTERS || ev == XMLStreamConstants.CDATA) && (inV || inInlineT)) {
+                    buf.append(r.getText());
+                } else if (ev == XMLStreamConstants.END_ELEMENT) {
+                    String local = r.getLocalName();
+                    if ("v".equals(local)) {
+                        inV = false;
+                    } else if ("t".equals(local)) {
+                        inInlineT = false;
+                    } else if ("c".equals(local)) {
+                        // Only capture cells needed for header detection or the 3 identity columns
+                        boolean needed = headerRow0 < 0
+                                || curCol0 == regIdx || curCol0 == nameIdx || curCol0 == userIdx;
+                        if (needed && buf.length() > 0) {
+                            String val = "s".equals(curType) ? lookupSharedString(buf.toString(), sharedStrings) : buf.toString();
+                            String trimmed = val != null ? val.trim() : "";
+                            if (!trimmed.isEmpty()) {
+                                rowCells.put(curCol0, trimmed);
+                            }
+                        }
+                        curType = null;
+                    } else if ("row".equals(local)) {
+                        if (headerRow0 < 0) {
+                            if (curRow0 >= MAX_HEADER_SCAN_ROWS) {
+                                break;
+                            }
+                            int rCol = -1, nCol = -1, uCol = -1;
+                            for (Map.Entry<Integer, String> e : rowCells.entrySet()) {
+                                String norm = e.getValue().replaceAll("\\s+", " ").trim().toLowerCase(Locale.ROOT);
+                                if (rCol < 0 && REG_NUMBER_ALIASES.contains(norm)) {
+                                    rCol = e.getKey();
+                                } else if (nCol < 0 && NAME_ALIASES.contains(norm)) {
+                                    nCol = e.getKey();
+                                } else if (uCol < 0 && (GENERIC_USERNAME_ALIASES.contains(norm) || norm.contains(platformLower))) {
+                                    uCol = e.getKey();
+                                }
+                            }
+                            if (rCol >= 0 && nCol >= 0 && uCol >= 0) {
+                                headerRow0 = curRow0;
+                                regIdx = rCol;
+                                nameIdx = nCol;
+                                userIdx = uCol;
+                            }
+                        } else {
+                            String regNo = rowCells.getOrDefault(regIdx, "");
+                            String name = rowCells.getOrDefault(nameIdx, "");
+                            String handle = rowCells.getOrDefault(userIdx, "");
+                            if (regNo.isEmpty() && name.isEmpty() && handle.isEmpty()) {
+                                emptyStreak++;
+                                if (emptyStreak >= 20) {
+                                    break;
+                                }
+                                continue;
+                            }
+                            emptyStreak = 0;
+                            if (regNo.isEmpty() && isSummaryFooterRow(handle)) {
+                                break;
+                            }
+                            if (regNo.isEmpty()) {
+                                continue;
+                            }
+                            String regKey = normalizeKey(regNo);
+                            if (!seenRegs.add(regKey)) {
+                                throw new ExcelValidationException(
+                                        "Sheet '" + platform + "' has duplicate Register Number '" + regNo + "'."
+                                );
+                            }
+                            rows.add(new SheetRow(regNo, name, handle));
+                            if (rows.size() > properties.getMaxRowsPerSheet()) {
+                                throw new ExcelValidationException(
+                                        "Sheet '" + platform + "' exceeds the limit of "
+                                                + properties.getMaxRowsPerSheet() + " student rows."
+                                );
+                            }
+                        }
+                    } else if ("sheetData".equals(local)) {
+                        break;
+                    }
+                }
+            }
+            r.close();
+        }
+
+        if (headerRow0 < 0) {
+            throw new ExcelValidationException(
+                    "Sheet '" + platform + "' is missing required columns (Register Number, Name, Username)."
+            );
+        }
+        return rows;
+    }
+
+    private static String lookupSharedString(String rawIdx, List<String> sharedStrings) {
+        try {
+            int idx = Integer.parseInt(rawIdx.trim());
+            return idx >= 0 && idx < sharedStrings.size() ? sharedStrings.get(idx) : "";
+        } catch (NumberFormatException ex) {
+            return "";
         }
     }
 

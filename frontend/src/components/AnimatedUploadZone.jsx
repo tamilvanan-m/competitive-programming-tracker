@@ -380,10 +380,12 @@ export function AnimatedUploadZone({
                 </div>
                 <div className="flex items-center justify-between gap-2 text-xs">
                   <span className="truncate font-mono text-ink-muted" title={displayName}>
-                    {displayName || "Uploading workbook…"}
+                    {clampedPct >= 92 && clampedPct < 100
+                      ? "Processing file..."
+                      : displayName || "Uploading workbook…"}
                   </span>
                   <span className="shrink-0 font-mono font-bold text-primary tabular-nums">
-                    {clampedPct}%
+                    {clampedPct >= 92 && clampedPct < 100 ? "…" : `${clampedPct}%`}
                   </span>
                 </div>
               </div>

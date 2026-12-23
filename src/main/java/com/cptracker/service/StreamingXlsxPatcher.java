@@ -284,6 +284,17 @@ public class StreamingXlsxPatcher {
             Map<String, String> sheetNameToPath = parseWorkbookSheets(zip, xmlIn, rels);
             List<String> sharedStrings = loadSharedStringsIfPresent(zip, xmlIn);
             Set<String> hyperlinkStyles = loadHyperlinkStyleIndexes(zip, xmlIn);
+            ZipEntry stylesEntry = zip.getEntry("xl/styles.xml");
+            if (stylesEntry == null) {
+                throw new UnsupportedSheetException("Missing xl/styles.xml");
+            }
+            ExcelResultStyles.StyledXmlResult styledXml;
+            try (InputStream sin = new BufferedInputStream(zip.getInputStream(stylesEntry))) {
+                styledXml = ExcelResultStyles.appendResultStyles(sin);
+            } catch (Exception ex) {
+                throw new UnsupportedSheetException("Could not append result styles to xl/styles.xml: " + ex.getMessage());
+            }
+            ExcelResultStyles.StyleIndexes resultStyles = styledXml.indexes();
             long tMeta = System.nanoTime();
 
             Map<String, SheetPlan> plansByEntryPath = new LinkedHashMap<>();
@@ -305,7 +316,7 @@ public class StreamingXlsxPatcher {
                 }
 
                 SheetPlan plan = scanAndPlanSheet(
-                        zip, sheetEntry, xmlIn, sharedStrings, hyperlinkStyles,
+                        zip, sheetEntry, xmlIn, sharedStrings, hyperlinkStyles, resultStyles,
                         platform, matchedSheetName, entryPath, pair.task(),
                         askDuplicates, overwriteDuplicates, foundDuplicates, skippedContests, warnings
                 );
@@ -343,6 +354,8 @@ public class StreamingXlsxPatcher {
                         try (InputStream in = new BufferedInputStream(zip.getInputStream(src), 64 * 1024)) {
                             rewriteSheetXml(in, zos, xmlIn, xmlOut, plan);
                         }
+                    } else if ("xl/styles.xml".equals(name)) {
+                        zos.write(styledXml.stylesXmlBytes());
                     } else if (setFullCalc && "xl/workbook.xml".equals(name)) {
                         try (InputStream in = new BufferedInputStream(zip.getInputStream(src), 16 * 1024)) {
                             rewriteWorkbookFullCalc(in, zos, xmlIn, xmlOut);
@@ -374,7 +387,7 @@ public class StreamingXlsxPatcher {
                     List.copyOf(skippedContests),
                     List.copyOf(patchedSheets),
                     sheetDetails,
-                    false, // styles.xml untouched
+                    true,  // styles.xml appended with 6 exact Times New Roman result styles (existing indexes untouched)
                     false, // sharedStrings.xml untouched
                     setFullCalc,
                     List.copyOf(warnings)
@@ -392,6 +405,7 @@ public class StreamingXlsxPatcher {
             XMLInputFactory xmlIn,
             List<String> sharedStrings,
             Set<String> hyperlinkStyles,
+            ExcelResultStyles.StyleIndexes resultStyles,
             String platform,
             String sheetName,
             String entryPath,
@@ -588,71 +602,15 @@ public class StreamingXlsxPatcher {
         int nameIdx = headerMatch[2];
         int userIdx = headerMatch[3];
 
-        // Pick reusable NON-HYPERLINK style indexes from the rightmost previous attendance & count columns
-        // (never mutate styles.xml and never reuse blue/underlined handle-column hyperlink styles).
-        int prevAttCol = -1;
-        int prevCountCol = -1;
-        Map<Integer, String> headerVals = state.headerRowValues.getOrDefault(headerRowIdx, Map.of());
-        for (Map.Entry<Integer, String> e : headerVals.entrySet()) {
-            String norm = normalizeHeader(e.getValue());
-            if (norm.contains("attended") && e.getKey() > prevAttCol) {
-                prevAttCol = e.getKey();
-            } else if (norm.contains("solved") && e.getKey() > prevCountCol) {
-                prevCountCol = e.getKey();
-            }
-        }
-        Map<Integer, String> hStyles = state.headerRowStyles.getOrDefault(headerRowIdx, Map.of());
-        Map<Integer, String> topStyles = headerRowIdx >= 1
-                ? state.headerRowStyles.getOrDefault(headerRowIdx - 1, Map.of())
-                : Map.of();
-
-        state.attHeaderStyle = firstNonHyperlink(
-                hStyles.get(prevAttCol),
-                hStyles.get(regIdx),
-                hStyles.get(nameIdx),
-                firstNonHyperlinkIn(hStyles.values(), hyperlinkStyles),
-                hyperlinkStyles
-        );
-        state.countHeaderStyle = firstNonHyperlink(
-                hStyles.get(prevCountCol),
-                state.attHeaderStyle,
-                hyperlinkStyles
-        );
-        state.topHeaderStyle = firstNonHyperlink(
-                topStyles.get(prevAttCol),
-                topStyles.get(prevCountCol),
-                firstNonHyperlinkIn(topStyles.values(), hyperlinkStyles),
-                state.attHeaderStyle,
-                hyperlinkStyles
-        );
-        state.headerStyle = state.attHeaderStyle;
-
-        // Data style: prefer rightmost count column's clean non-hyperlink style, then reg/name columns
-        state.dataStyle = firstNonHyperlink(
-                state.countDataStyleByCol.get(prevCountCol),
-                firstNonHyperlinkIn(state.countDataStyleByCol.values(), hyperlinkStyles),
-                state.headerRowStyles.getOrDefault(headerRowIdx + 1, Map.of()).get(regIdx),
-                state.headerRowStyles.getOrDefault(headerRowIdx + 1, Map.of()).get(nameIdx),
-                hyperlinkStyles
-        );
-        if (state.dataStyle == null) {
-            state.dataStyle = state.headerStyle;
-        }
-
-        // Yes / No fills: prefer rightmost previous attendance column so exact green/red-pink fills match
-        if (prevAttCol >= 0 && state.yesStyleByCol.containsKey(prevAttCol)) {
-            state.yesStyle = state.yesStyleByCol.get(prevAttCol);
-        }
-        if (prevAttCol >= 0 && state.noStyleByCol.containsKey(prevAttCol)) {
-            state.noStyle = state.noStyleByCol.get(prevAttCol);
-        }
-        if (state.yesStyle == null) {
-            state.yesStyle = state.dataStyle;
-        }
-        if (state.noStyle == null) {
-            state.noStyle = state.dataStyle;
-        }
-        state.errorStyle = state.noStyle != null ? state.noStyle : state.dataStyle;
+        // Use the single shared Times New Roman style set appended to xl/styles.xml for ALL platforms.
+        state.topHeaderStyle = resultStyles.headerStyle();
+        state.attHeaderStyle = resultStyles.headerStyle();
+        state.countHeaderStyle = resultStyles.headerStyle();
+        state.headerStyle = resultStyles.headerStyle();
+        state.yesStyle = resultStyles.yesStyle();
+        state.noStyle = resultStyles.noStyle();
+        state.dataStyle = resultStyles.valueStyle();
+        state.errorStyle = resultStyles.errorStyle();
 
         boolean isContest = "CONTEST".equalsIgnoreCase(task.featureType());
         Set<Integer> reservedCols = new HashSet<>(state.occupiedCols);
@@ -754,28 +712,25 @@ public class StreamingXlsxPatcher {
                         addCell(newCellsByRow0, r0, startCol, state.errorStyle, false, "Error");
                         addCell(newCellsByRow0, r0, startCol + 1, state.errorStyle, false, "Error");
                     } else {
-                        String attendedVal = res.attended() != null ? res.attended() : "Error";
-                        boolean isYes = "Yes".equalsIgnoreCase(attendedVal);
-                        boolean isNo = "No".equalsIgnoreCase(attendedVal);
-                        boolean isAttError = !isYes && !isNo
-                                && !"Incomplete".equalsIgnoreCase(attendedVal)
-                                && !"Pending".equalsIgnoreCase(attendedVal);
-                        String attStyle = isYes ? state.yesStyle
-                                : (isNo ? state.noStyle : (isAttError ? state.errorStyle : state.dataStyle));
-                        addCell(newCellsByRow0, r0, startCol, attStyle, false, attendedVal);
-
+                        boolean isYes = ExcelResultStyles.isSuccessYes(res.attended());
+                        boolean isNo = ExcelResultStyles.isSuccessNo(res.attended());
                         if (isNo) {
-                            // Match older columns: write "NA" in the count column when student did not attend.
+                            addCell(newCellsByRow0, r0, startCol, state.noStyle, false, "No");
                             addCell(newCellsByRow0, r0, startCol + 1, state.dataStyle, false, "NA");
-                        } else {
+                        } else if (isYes) {
                             Integer solvedInt = tryParseInt(res.problemsSolved());
                             if (solvedInt != null) {
+                                addCell(newCellsByRow0, r0, startCol, state.yesStyle, false, "Yes");
                                 addCell(newCellsByRow0, r0, startCol + 1, state.dataStyle, true, String.valueOf(solvedInt));
                             } else {
-                                String val = res.problemsSolved() != null ? res.problemsSolved() : "Error";
-                                String sStyle = "Error".equalsIgnoreCase(val) ? state.errorStyle : state.dataStyle;
-                                addCell(newCellsByRow0, r0, startCol + 1, sStyle, false, val);
+                                // Missing or error solved count: mark Error in BOTH affected cells (#C00000 white bold)
+                                addCell(newCellsByRow0, r0, startCol, state.errorStyle, false, "Error");
+                                addCell(newCellsByRow0, r0, startCol + 1, state.errorStyle, false, "Error");
                             }
+                        } else {
+                            // Any error / invalid ID / missing data / incomplete / pending -> Error in BOTH cols (#C00000 white bold)
+                            addCell(newCellsByRow0, r0, startCol, state.errorStyle, false, "Error");
+                            addCell(newCellsByRow0, r0, startCol + 1, state.errorStyle, false, "Error");
                         }
                     }
                     maxFinalRow = Math.max(maxFinalRow, r0);
@@ -828,8 +783,7 @@ public class StreamingXlsxPatcher {
                 if (solvedInt != null) {
                     addCell(newCellsByRow0, r0, startCol, state.dataStyle, true, String.valueOf(solvedInt));
                 } else {
-                    String val = res != null && res.problemsSolved() != null ? res.problemsSolved() : "Error";
-                    addCell(newCellsByRow0, r0, startCol, state.dataStyle, false, val);
+                    addCell(newCellsByRow0, r0, startCol, state.errorStyle, false, "Error");
                 }
             }
         }

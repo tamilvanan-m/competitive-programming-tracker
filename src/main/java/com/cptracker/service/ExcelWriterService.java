@@ -58,8 +58,8 @@ public class ExcelWriterService {
 
     private static final Logger log = LoggerFactory.getLogger(ExcelWriterService.class);
 
-    private static final String DEFAULT_FONT_NAME = "Bookman Old Style";
-    private static final short DEFAULT_FONT_SIZE = 11;
+    private static final String DEFAULT_FONT_NAME = ExcelResultStyles.FONT_NAME;
+    private static final short DEFAULT_FONT_SIZE = (short) ExcelResultStyles.FONT_SIZE_PT;
     private static final int MAX_HEADER_LENGTH = 60;
     // Compact column widths matching the reference tracking sheet (1/256th of a character width)
     private static final int RESULT_COL_WIDTH = Math.round(17.88f * 256);   // ~17.88 chars (Contest, Date, Date Range, Ranking metrics)
@@ -324,14 +324,14 @@ public class ExcelWriterService {
             header = source.header();
         }
 
-        FontSpec dataFontSpec = detectFontSpec(workbook, sheet, header.rowIndex() + 1, header.userIdx());
-        FontSpec headerFontSpec = detectFontSpec(workbook, sheet, header.rowIndex(), header.userIdx());
+        FontSpec dataFontSpec = new FontSpec(ExcelResultStyles.FONT_NAME, DEFAULT_FONT_SIZE);
+        FontSpec headerFontSpec = new FontSpec(ExcelResultStyles.FONT_NAME, DEFAULT_FONT_SIZE);
 
-        CellStyle yesStyle = createDataCellStyle(workbook, dataFontSpec, false, new byte[]{(byte) 183, (byte) 225, (byte) 205});
-        CellStyle noStyle = createDataCellStyle(workbook, dataFontSpec, false, new byte[]{(byte) 244, (byte) 204, (byte) 204});
+        CellStyle yesStyle = createDataCellStyle(workbook, dataFontSpec, false, new byte[]{(byte) 0xB7, (byte) 0xE1, (byte) 0xCD});
+        CellStyle noStyle = createDataCellStyle(workbook, dataFontSpec, false, new byte[]{(byte) 0xF4, (byte) 0xCC, (byte) 0xCC});
         CellStyle plainDataStyle = createDataCellStyle(workbook, dataFontSpec, false, null);
-        CellStyle incompleteStyle = createDataCellStyle(workbook, dataFontSpec, true, new byte[]{(byte) 254, (byte) 243, (byte) 199});
-        CellStyle errorStyle = createDataCellStyle(workbook, dataFontSpec, true, new byte[]{(byte) 254, (byte) 226, (byte) 226});
+        CellStyle errorStyle = createErrorCellStyle(workbook, dataFontSpec);
+        CellStyle incompleteStyle = errorStyle;
 
         int firstDataRow = header.rowIndex() + 1;
         int lastRow = sheet.getLastRowNum();
@@ -719,19 +719,30 @@ public class ExcelWriterService {
             return;
         }
 
-        attendedCell.setCellValue(result.attended());
-        if ("Yes".equalsIgnoreCase(result.attended())) {
-            attendedCell.setCellStyle(yesStyle);
-        } else if ("No".equalsIgnoreCase(result.attended())) {
+        if (ExcelResultStyles.isSuccessNo(result.attended())) {
+            attendedCell.setCellValue("No");
             attendedCell.setCellStyle(noStyle);
-        } else if ("Incomplete".equalsIgnoreCase(result.attended())
-                || "Pending".equalsIgnoreCase(result.attended())) {
-            attendedCell.setCellStyle(incompleteStyle);
+            solvedCell.setCellValue("NA");
+            solvedCell.setCellStyle(plainDataStyle);
+        } else if (ExcelResultStyles.isSuccessYes(result.attended())) {
+            Integer solvedInt = tryParseInt(result.problemsSolved());
+            if (solvedInt != null) {
+                attendedCell.setCellValue("Yes");
+                attendedCell.setCellStyle(yesStyle);
+                solvedCell.setCellValue(solvedInt);
+                solvedCell.setCellStyle(plainDataStyle);
+            } else {
+                attendedCell.setCellValue("Error");
+                attendedCell.setCellStyle(errorStyle);
+                solvedCell.setCellValue("Error");
+                solvedCell.setCellStyle(errorStyle);
+            }
         } else {
+            attendedCell.setCellValue("Error");
             attendedCell.setCellStyle(errorStyle);
+            solvedCell.setCellValue("Error");
+            solvedCell.setCellStyle(errorStyle);
         }
-
-        writeSolvedCell(solvedCell, result, plainDataStyle, incompleteStyle, errorStyle);
     }
 
     private void writeSolvedCell(
@@ -751,15 +762,6 @@ public class ExcelWriterService {
         if (solvedInt != null) {
             cell.setCellValue(solvedInt);
             cell.setCellStyle(plainDataStyle);
-        } else if ("NA".equalsIgnoreCase(result.problemsSolved())) {
-            cell.setCellValue("NA");
-            cell.setCellStyle(plainDataStyle);
-        } else if ("Incomplete".equalsIgnoreCase(result.problemsSolved())) {
-            cell.setCellValue("Incomplete");
-            cell.setCellStyle(incompleteStyle);
-        } else if ("Pending".equalsIgnoreCase(result.problemsSolved())) {
-            cell.setCellValue("Pending");
-            cell.setCellStyle(incompleteStyle);
         } else {
             cell.setCellValue("Error");
             cell.setCellStyle(errorStyle);
@@ -1079,6 +1081,24 @@ public class ExcelWriterService {
         style.setWrapText(true);
         style.setAlignment(HorizontalAlignment.CENTER);
         style.setVerticalAlignment(VerticalAlignment.CENTER);
+        applyThinBorders(style);
+        return style;
+    }
+
+    private CellStyle createErrorCellStyle(XSSFWorkbook workbook, FontSpec fontSpec) {
+        XSSFCellStyle style = workbook.createCellStyle();
+        Font font = workbook.createFont();
+        font.setFontName(fontSpec.name());
+        font.setFontHeightInPoints(fontSpec.size());
+        font.setBold(true);
+        if (font instanceof org.apache.poi.xssf.usermodel.XSSFFont xFont) {
+            xFont.setColor(new XSSFColor(new byte[]{(byte) 0xFF, (byte) 0xFF, (byte) 0xFF}, new DefaultIndexedColorMap()));
+        }
+        style.setFont(font);
+        style.setAlignment(HorizontalAlignment.CENTER);
+        style.setVerticalAlignment(VerticalAlignment.CENTER);
+        style.setFillForegroundColor(new XSSFColor(new byte[]{(byte) 0xC0, 0x00, 0x00}, new DefaultIndexedColorMap()));
+        style.setFillPattern(FillPatternType.SOLID_FOREGROUND);
         applyThinBorders(style);
         return style;
     }

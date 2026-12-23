@@ -693,9 +693,8 @@ public class StreamingXlsxPatcher {
                         skippedContests.add(platform + ": " + spec.fullLabel());
                         continue;
                     }
-                    throw new UnsupportedSheetException(
-                            "Overwriting existing contest column in '" + sheetName + "' requires POI fallback."
-                    );
+                    // Overwrite existing two contest columns in place (no duplicate columns, no POI fallback!).
+                    startCol = existingCol;
                 } else {
                     startCol = findFirstEmptyColumns(reservedCols, 2);
                 }
@@ -718,7 +717,10 @@ public class StreamingXlsxPatcher {
                 if (headerRowIdx >= 1) {
                     addCell(newCellsByRow0, headerRowIdx - 1, startCol, state.topHeaderStyle, false, spec.topLabel());
                     addCell(newCellsByRow0, headerRowIdx - 1, startCol + 1, state.topHeaderStyle, false, "");
-                    newMerges.add(new MergeRect(headerRowIdx - 1, startCol, headerRowIdx - 1, startCol + 1));
+                    MergeRect headerMerge = new MergeRect(headerRowIdx - 1, startCol, headerRowIdx - 1, startCol + 1);
+                    if (!containsMerge(state.merges, headerMerge) && !containsMerge(newMerges, headerMerge)) {
+                        newMerges.add(headerMerge);
+                    }
 
                     addCell(newCellsByRow0, headerRowIdx, startCol, state.attHeaderStyle, false, "ATTENDED\nYES / NO");
                     addCell(newCellsByRow0, headerRowIdx, startCol + 1, state.countHeaderStyle, false, "NO OF\nPROBLEMS\nSOLVED");
@@ -887,9 +889,21 @@ public class StreamingXlsxPatcher {
 
         // Track remaining target rows in case any row didn't exist yet inside sheetData
         TreeMap<Integer, List<NewCellSpec>> pendingRows = new TreeMap<>(plan.newCellsByRow0());
+        // Track pending new cells for the CURRENT row, strictly sorted by ascending colIdx
+        TreeMap<Integer, NewCellSpec> currentRowPending = null;
+        int currentCellCol0 = -1;
+        int skipDepth = 0;
 
         while (r.hasNext()) {
             int ev = r.next();
+            if (skipDepth > 0) {
+                if (ev == XMLStreamConstants.START_ELEMENT) {
+                    skipDepth++;
+                } else if (ev == XMLStreamConstants.END_ELEMENT) {
+                    skipDepth--;
+                }
+                continue;
+            }
             switch (ev) {
                 case XMLStreamConstants.START_DOCUMENT -> w.writeStartDocument("UTF-8", "1.0");
                 case XMLStreamConstants.START_ELEMENT -> {
@@ -907,13 +921,23 @@ public class StreamingXlsxPatcher {
                     } else if ("row".equals(local)) {
                         int rNum = parseIntAttr(r, "r", curRow0 + 2);
                         curRow0 = rNum - 1;
+                        currentCellCol0 = -1;
                         // Emit any missing target rows that belong before this row
                         while (!pendingRows.isEmpty() && pendingRows.firstKey() < curRow0) {
                             Map.Entry<Integer, List<NewCellSpec>> missing = pendingRows.pollFirstEntry();
                             writeSyntheticRow(w, missing.getKey(), missing.getValue());
                         }
+                        List<NewCellSpec> rowList = pendingRows.remove(curRow0);
+                        if (rowList != null && !rowList.isEmpty()) {
+                            currentRowPending = new TreeMap<>();
+                            for (NewCellSpec cell : rowList) {
+                                currentRowPending.put(cell.colIdx(), cell);
+                            }
+                        } else {
+                            currentRowPending = null;
+                        }
                         String spans = r.getAttributeValue(null, "spans");
-                        if (spans != null && pendingRows.containsKey(curRow0)) {
+                        if (spans != null && currentRowPending != null) {
                             int firstSpan = 1;
                             int colon = spans.indexOf(':');
                             if (colon > 0) {
@@ -928,6 +952,25 @@ public class StreamingXlsxPatcher {
                         } else {
                             writeStartElementWithAttrs(r, w, Map.of());
                         }
+                    } else if ("c".equals(local)) {
+                        String ref = r.getAttributeValue(null, "r");
+                        int col0 = ref != null ? parseColIndex(ref) : (currentCellCol0 + 1);
+                        currentCellCol0 = col0;
+                        if (currentRowPending != null && !currentRowPending.isEmpty()) {
+                            // Emit all pending new cells strictly BEFORE this existing cell column
+                            while (!currentRowPending.isEmpty() && currentRowPending.firstKey() < col0) {
+                                NewCellSpec before = currentRowPending.pollFirstEntry().getValue();
+                                writeNewCell(w, curRow0, before);
+                            }
+                            // If this existing cell occupies the exact target column, REPLACE it (never duplicate!)
+                            NewCellSpec replacement = currentRowPending.remove(col0);
+                            if (replacement != null) {
+                                writeNewCell(w, curRow0, replacement);
+                                skipDepth = 1;
+                                break;
+                            }
+                        }
+                        writeStartElementWithAttrs(r, w, Map.of());
                     } else if ("mergeCells".equals(local)) {
                         int existingCount = parseIntAttr(r, "count", 0);
                         int newCount = existingCount + plan.newMerges().size();
@@ -947,12 +990,12 @@ public class StreamingXlsxPatcher {
                         wroteCols = true;
                         w.writeEndElement();
                     } else if ("row".equals(local)) {
-                        List<NewCellSpec> toAppend = pendingRows.remove(curRow0);
-                        if (toAppend != null && !toAppend.isEmpty()) {
-                            for (NewCellSpec cell : toAppend) {
+                        if (currentRowPending != null && !currentRowPending.isEmpty()) {
+                            for (NewCellSpec cell : currentRowPending.values()) {
                                 writeNewCell(w, curRow0, cell);
                             }
                         }
+                        currentRowPending = null;
                         w.writeEndElement();
                     } else if ("sheetData".equals(local)) {
                         // Emit any remaining synthetic rows after the last existing row
@@ -1448,6 +1491,18 @@ public class StreamingXlsxPatcher {
                 return col;
             }
         }
+    }
+
+    private static boolean containsMerge(List<MergeRect> merges, MergeRect target) {
+        for (MergeRect m : merges) {
+            if (m.firstRow() == target.firstRow()
+                    && m.firstCol() == target.firstCol()
+                    && m.lastRow() == target.lastRow()
+                    && m.lastCol() == target.lastCol()) {
+                return true;
+            }
+        }
+        return false;
     }
 
     private static void addCell(

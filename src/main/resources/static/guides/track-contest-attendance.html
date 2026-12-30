@@ -1,0 +1,558 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>How to Check Whether Students Attended a Coding Contest | CP Tracker</title>
+    <meta
+      name="description"
+      content="Learn how to verify student attendance and problems solved for Codeforces, LeetCode and CodeChef contests using an Excel (.xlsx) class list in CP Tracker."
+    />
+    <link rel="canonical" href="https://cptracker.live/guides/track-contest-attendance" />
+    <link rel="icon" href="/favicon.ico" sizes="16x16 32x32 48x48" />
+    <link rel="icon" type="image/png" sizes="192x192" href="/favicon-192x192.png" />
+    <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+    <link rel="apple-touch-icon" href="/favicon.svg" />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=Instrument+Sans:wght@400;500;600;700&family=Source+Code+Pro:wght@500;600&family=Wix+Madefor+Display:wght@600;700&display=swap"
+      rel="stylesheet"
+    />
+    <style>
+      :root {
+        --bg: #faf8ff;
+        --card: #ffffff;
+        --low: #f3f3fe;
+        --border: #c3c6d7;
+        --ink: #191b23;
+        --muted: #434655;
+        --subtle: #64697a;
+        --primary: #004ac6;
+        --primary-hover: #2563eb;
+        --primary-tint: #eef0ff;
+        --ok-bg: #dcfce7;
+        --ok-ink: #14532d;
+        --warn-bg: #fef3c7;
+        --warn-ink: #78350f;
+        --err-bg: #ffdad6;
+        --err-ink: #93000a;
+        --info-bg: #e0f2fe;
+        --info-ink: #0c4a6e;
+        --xl-yes: #b7e1cd;
+        --xl-no: #f4cccc;
+        --xl-err: #c00000;
+      }
+      * {
+        box-sizing: border-box;
+      }
+      body {
+        margin: 0;
+        background: var(--bg);
+        color: var(--ink);
+        font-family: "Instrument Sans", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+        line-height: 1.6;
+        -webkit-font-smoothing: antialiased;
+      }
+      a {
+        color: var(--primary);
+        text-decoration: none;
+      }
+      a:hover {
+        text-decoration: underline;
+      }
+      code {
+        font-family: "Source Code Pro", ui-monospace, SFMono-Regular, Menlo, monospace;
+        font-size: 0.88em;
+        background: var(--low);
+        border: 1px solid #e1e2ed;
+        border-radius: 4px;
+        padding: 0.08rem 0.35rem;
+        color: var(--ink);
+      }
+      .wrap {
+        max-width: 820px;
+        margin: 0 auto;
+        padding: 0 1rem;
+      }
+      header.topbar {
+        border-bottom: 1px solid var(--border);
+        background: var(--card);
+      }
+      .topbar-inner {
+        max-width: 820px;
+        margin: 0 auto;
+        padding: 0.85rem 1rem;
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 1rem;
+      }
+      .brand {
+        display: inline-flex;
+        align-items: center;
+        gap: 0.55rem;
+        font-family: "Wix Madefor Display", "Instrument Sans", sans-serif;
+        font-weight: 700;
+        font-size: 1.05rem;
+        color: var(--ink);
+        text-decoration: none;
+      }
+      .brand-mark {
+        width: 28px;
+        height: 28px;
+        border-radius: 7px;
+        background: var(--primary);
+        color: #ffffff;
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        font-family: "Source Code Pro", monospace;
+        font-size: 0.82rem;
+        font-weight: 700;
+      }
+      .nav-cta {
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        background: var(--primary);
+        color: #ffffff;
+        font-weight: 600;
+        font-size: 0.875rem;
+        padding: 0.5rem 0.95rem;
+        border-radius: 8px;
+        white-space: nowrap;
+      }
+      .nav-cta:hover {
+        background: var(--primary-hover);
+        text-decoration: none;
+      }
+      main {
+        padding: 2.25rem 0 3.5rem;
+      }
+      .crumb {
+        font-size: 0.82rem;
+        color: var(--subtle);
+        margin-bottom: 0.75rem;
+      }
+      h1 {
+        font-family: "Wix Madefor Display", "Instrument Sans", sans-serif;
+        font-size: clamp(1.75rem, 4vw, 2.35rem);
+        line-height: 1.15;
+        letter-spacing: -0.02em;
+        margin: 0 0 1rem;
+      }
+      h2 {
+        font-family: "Wix Madefor Display", "Instrument Sans", sans-serif;
+        font-size: 1.35rem;
+        line-height: 1.25;
+        margin: 2.25rem 0 0.75rem;
+      }
+      h3 {
+        font-size: 1.02rem;
+        margin: 1.25rem 0 0.35rem;
+      }
+      p {
+        margin: 0 0 0.9rem;
+        color: var(--muted);
+      }
+      ul, ol {
+        margin: 0.4rem 0 1rem;
+        padding-left: 1.3rem;
+        color: var(--muted);
+      }
+      li {
+        margin-bottom: 0.45rem;
+      }
+      li strong {
+        color: var(--ink);
+      }
+      .answer-box {
+        background: var(--primary-tint);
+        border: 1px solid var(--border);
+        border-left: 4px solid var(--primary);
+        border-radius: 10px;
+        padding: 1rem 1.15rem;
+        margin: 1.1rem 0 1.5rem;
+      }
+      .answer-box p {
+        margin: 0;
+        color: var(--ink);
+        font-size: 0.97rem;
+      }
+      .table-wrap {
+        width: 100%;
+        overflow-x: auto;
+        margin: 0.75rem 0 1.25rem;
+        border: 1px solid var(--border);
+        border-radius: 10px;
+        background: var(--card);
+      }
+      table {
+        width: 100%;
+        border-collapse: collapse;
+        min-width: 520px;
+        font-size: 0.88rem;
+      }
+      th, td {
+        padding: 0.65rem 0.75rem;
+        border-bottom: 1px solid #e1e2ed;
+        text-align: left;
+        vertical-align: top;
+      }
+      th {
+        background: var(--low);
+        font-weight: 600;
+        color: var(--ink);
+      }
+      tr:last-child td {
+        border-bottom: none;
+      }
+      .chip {
+        display: inline-block;
+        padding: 0.14rem 0.55rem;
+        border-radius: 999px;
+        font-size: 0.78rem;
+        font-weight: 600;
+        white-space: nowrap;
+      }
+      .chip-ok { background: var(--ok-bg); color: var(--ok-ink); }
+      .chip-warn { background: var(--warn-bg); color: var(--warn-ink); }
+      .chip-err { background: var(--err-bg); color: var(--err-ink); }
+      .chip-info { background: var(--info-bg); color: var(--info-ink); }
+      .xl-yes { background: var(--xl-yes); color: #000000; font-weight: 600; text-align: center; }
+      .xl-no { background: var(--xl-no); color: #000000; font-weight: 600; text-align: center; }
+      .xl-err { background: var(--xl-err); color: #ffffff; font-weight: 700; text-align: center; }
+      .faq-item {
+        background: var(--card);
+        border: 1px solid var(--border);
+        border-radius: 10px;
+        padding: 0.9rem 1.1rem;
+        margin-bottom: 0.75rem;
+      }
+      .faq-item h3 {
+        margin: 0 0 0.35rem;
+        color: var(--ink);
+      }
+      .faq-item p {
+        margin: 0;
+        font-size: 0.93rem;
+      }
+      .cta-banner {
+        margin-top: 2.25rem;
+        background: var(--primary);
+        color: #ffffff;
+        border-radius: 14px;
+        padding: 1.5rem 1.4rem;
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        justify-content: space-between;
+        gap: 1rem;
+      }
+      .cta-banner h2 {
+        margin: 0 0 0.25rem;
+        color: #ffffff;
+        font-size: 1.25rem;
+      }
+      .cta-banner p {
+        margin: 0;
+        color: rgba(255, 255, 255, 0.9);
+        font-size: 0.93rem;
+      }
+      .cta-btn {
+        display: inline-flex;
+        align-items: center;
+        background: #ffffff;
+        color: #191b23;
+        font-weight: 600;
+        font-size: 0.92rem;
+        padding: 0.6rem 1.15rem;
+        border-radius: 8px;
+        white-space: nowrap;
+      }
+      .cta-btn:hover {
+        background: var(--low);
+        text-decoration: none;
+      }
+      footer {
+        border-top: 1px solid var(--border);
+        background: var(--low);
+        padding: 1.5rem 1rem;
+        font-size: 0.85rem;
+        color: var(--muted);
+      }
+      .footer-inner {
+        max-width: 820px;
+        margin: 0 auto;
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        justify-content: space-between;
+        gap: 0.75rem;
+      }
+      .footer-links {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 1rem;
+      }
+      @media (max-width: 540px) {
+        .topbar-inner { padding: 0.75rem 1rem; }
+        .nav-cta { font-size: 0.82rem; padding: 0.45rem 0.75rem; }
+        main { padding: 1.5rem 0 2.5rem; }
+        .cta-banner { padding: 1.25rem; }
+      }
+    </style>
+  </head>
+  <body>
+    <header class="topbar">
+      <div class="topbar-inner">
+        <a class="brand" href="/">
+          <span class="brand-mark" aria-hidden="true">&gt;_</span>
+          <span>CP Tracker</span>
+        </a>
+        <a class="nav-cta" href="/">Start tracking</a>
+      </div>
+    </header>
+
+    <main class="wrap">
+      <p class="crumb"><a href="/">Home</a> &rsaquo; Guides &rsaquo; Track Contest Attendance</p>
+      <h1>How to check whether students attended a coding contest</h1>
+
+      <div class="answer-box">
+        <p>
+          <strong>Short answer:</strong> Upload your class list as an <code>.xlsx</code> file to
+          <a href="/">CP Tracker</a>, select <strong>Codeforces</strong>, <strong>LeetCode</strong>, and/or
+          <strong>CodeChef</strong>, pick the <strong>Contest</strong> report, choose the contest date in
+          <strong>IST</strong>, tick the contest(s), and run the fetch. CP Tracker appends two color-coded columns per
+          contest &mdash; <strong>Attended</strong> (<code>Yes</code> / <code>No</code>) and <strong>Solved</strong>
+          (count or <code>NA</code>) &mdash; directly into your workbook without overwriting existing data.
+        </p>
+      </div>
+
+      <h2>Supported platforms &amp; request pacing</h2>
+      <p>
+        Each selected platform runs in its own parallel queue, so a slow or rate-limited platform never delays the others.
+        In one run, you can pick up to <strong>10 contests per platform</strong> (<strong>20 contests total</strong>).
+      </p>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Platform</th>
+              <th>Contest report</th>
+              <th>Request pacing</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><strong>Codeforces</strong></td>
+              <td>Attended + Solved (IST date lookup)</td>
+              <td><code>2.1s</code> between requests</td>
+            </tr>
+            <tr>
+              <td><strong>LeetCode</strong></td>
+              <td>Attended + Solved (IST date lookup; 20-submission fallback if ranking history is pending)</td>
+              <td><code>1.0s</code> between requests</td>
+            </tr>
+            <tr>
+              <td><strong>CodeChef</strong></td>
+              <td>Attended + Solved (IST date lookup)</td>
+              <td><code>2.5s</code> + up to <code>0.5s</code> jitter (10s / 30s / 60s backoff if blocked)</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+
+      <h2>Required Excel columns (.xlsx)</h2>
+      <p>
+        Use a standard <code>.xlsx</code> workbook (<code>.xlsm</code>, <code>.xls</code>, and <code>.csv</code> are
+        rejected). Column headers are case-insensitive and detected anywhere within the top 10 rows.
+      </p>
+      <ul>
+        <li><strong>Option A &mdash; Separate sheets per platform (recommended):</strong> Tabs named <code>Codeforces</code>, <code>LeetCode</code>, and <code>CodeChef</code> (extra tabs like <code>INDEX</code> or <code>check</code> are ignored).</li>
+        <li><strong>Option B &mdash; One combined sheet:</strong> Include platform-specific handle headers such as <code>Codeforces ID</code>, <code>LeetCode ID</code>, and <code>CodeChef ID</code> (also accepts <code>Username</code> or <code>Handle</code> after the platform name).</li>
+      </ul>
+
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Required field</th>
+              <th>Accepted header names</th>
+              <th>Notes</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><strong>Register Number</strong></td>
+              <td><code>Register Number</code>, <code>REG NUMBER</code>, <code>Reg No</code>, <code>Register No</code>, <code>Registration Number</code>, <code>Reg. No</code>, <code>Reg. Number</code></td>
+              <td>Unique per sheet; used to match students across platform tabs.</td>
+            </tr>
+            <tr>
+              <td><strong>Name</strong></td>
+              <td><code>Name</code>, <code>Student Name</code></td>
+              <td>Shown in preview and results tables.</td>
+            </tr>
+            <tr>
+              <td><strong>Username / Handle</strong></td>
+              <td>Dedicated tab: <code>Username</code>, <code>User Name</code>, <code>Handle</code>, <code>User ID</code>, or <code>&lt;Platform&gt; ID</code> / <code>Username</code> / <code>Handle</code></td>
+              <td>Combined sheet requires the platform prefix on each handle column.</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+
+      <p><strong>Sample combined master sheet (dummy data):</strong></p>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Register Number</th>
+              <th>Name</th>
+              <th>Codeforces ID</th>
+              <th>LeetCode ID</th>
+              <th>CodeChef ID</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td>21CS001</td>
+              <td>Aarav Kumar</td>
+              <td>aarav_cf</td>
+              <td>aarav_lc</td>
+              <td>aarav_cc</td>
+            </tr>
+            <tr>
+              <td>21CS002</td>
+              <td>Divya Nair</td>
+              <td>divya_cf</td>
+              <td>divya_lc</td>
+              <td>divya_cc</td>
+            </tr>
+            <tr>
+              <td>21CS003</td>
+              <td>Karthik R</td>
+              <td>karthik_cf</td>
+              <td>karthik_lc</td>
+              <td>karthik_cc</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+
+      <p>
+        Limits: max <strong>2 MB</strong> file size, <strong>200 rows per sheet</strong>, <strong>600 total rows</strong>
+        across selected sheets, and <strong>5 uploads per minute per IP</strong>. Download ready-to-edit examples:
+        <a href="/samples/sample_separate_sheets.xlsx" download>separate sheets (.xlsx)</a>,
+        <a href="/samples/sample_master_sheet.xlsx" download>master sheet (.xlsx)</a>, or
+        <a href="/samples/sample_reference_style.xlsx" download>reference tracker format (.xlsx)</a>.
+      </p>
+
+      <h2>Step-by-step workflow</h2>
+      <ol>
+        <li>Open <a href="/">CP Tracker</a> and select <strong>Start tracking</strong>.</li>
+        <li>Tick one or more platforms (<strong>Codeforces</strong>, <strong>LeetCode</strong>, <strong>CodeChef</strong>) and choose the <strong>Contest</strong> report.</li>
+        <li>Upload your <code>.xlsx</code> file and verify the parsed student list on the <strong>Preview</strong> screen.</li>
+        <li>For each platform, pick the contest date in <strong>IST</strong>, search for contests on that date, and check the contest(s) you want (you can combine multiple dates and contests in one run).</li>
+        <li>Start fetching. Progress cards run in parallel per platform and show completed, blocked, and remaining students.</li>
+        <li>Review results, filter by status if needed, retry only blocked/temporary errors, and click <strong>Download</strong> (per platform or all platforms combined). If the same contest header already exists on your sheet, CP Tracker asks whether to <strong>skip</strong> or <strong>overwrite</strong> it.</li>
+      </ol>
+
+      <h2>How to read the results</h2>
+      <p>
+        For each contest, CP Tracker writes two columns into the first empty columns on the corresponding sheet:
+        <code>&lt;dd-MM-yyyy&gt; &lt;Contest Name&gt; - Attended</code> and
+        <code>&lt;dd-MM-yyyy&gt; &lt;Contest Name&gt; - Solved</code>.
+      </p>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Register Number</th>
+              <th>Name</th>
+              <th>18-03-2026 Starters 178 - Attended</th>
+              <th>18-03-2026 Starters 178 - Solved</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td>21CS001</td>
+              <td>Aarav Kumar</td>
+              <td class="xl-yes">Yes</td>
+              <td style="text-align:center;">4</td>
+            </tr>
+            <tr>
+              <td>21CS002</td>
+              <td>Divya Nair</td>
+              <td class="xl-no">No</td>
+              <td style="text-align:center;">NA</td>
+            </tr>
+            <tr>
+              <td>21CS003</td>
+              <td>Karthik R</td>
+              <td class="xl-err">Error</td>
+              <td class="xl-err">Error</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+
+      <ul>
+        <li><strong>Green (<code>Yes</code>):</strong> The student attended the contest; the adjacent column holds their solved count.</li>
+        <li><strong>Light red (<code>No</code>):</strong> The lookup succeeded and the student did not attend; the adjacent column is always <code>NA</code>.</li>
+        <li><strong>Dark red (<code>Error</code>, bold white text):</strong> Lookup failed, username was invalid, or data was incomplete/pending &mdash; never silently recorded as <code>0</code>.</li>
+        <li><strong>Dashboard status chips:</strong> <span class="chip chip-ok">Success</span> verified, <span class="chip chip-warn">Blocked</span> retryable network/rate-limit block, <span class="chip chip-err">Check username</span> handle not found, <span class="chip chip-info">Incomplete</span> cut off or pending data.</li>
+      </ul>
+
+      <h2>Frequently asked questions</h2>
+      <div class="faq-item">
+        <h3>What happens if I download the same contest twice?</h3>
+        <p>
+          CP Tracker checks existing contest headers before writing. When a matching contest already exists, you can
+          choose to skip it or overwrite those two columns. New contests are always appended to the first empty columns
+          without disturbing earlier records.
+        </p>
+      </div>
+      <div class="faq-item">
+        <h3>What if a few students show &ldquo;Blocked&rdquo;?</h3>
+        <p>
+          Platforms occasionally rate-limit bursts of requests. Click <strong>Retry</strong> on that platform to re-fetch
+          only the retryable (<code>Blocked</code> / temporary error) students while keeping already-completed results
+          intact.
+        </p>
+      </div>
+      <div class="faq-item">
+        <h3>What if the server restarts or 30 minutes pass before I download?</h3>
+        <p>
+          Temporary server files expire after <strong>30 minutes</strong> of inactivity. If a job expires before you
+          download the <code>.xlsx</code>, you can export your in-memory results as a CSV backup or re-upload to run a
+          fresh workbook export.
+        </p>
+      </div>
+
+      <p style="margin-top:1.5rem;">
+        Related guide: <a href="/guides/track-leetcode-progress">How to track students&apos; LeetCode progress &rarr;</a>
+      </p>
+
+      <div class="cta-banner">
+        <div>
+          <h2>Verify contest attendance for your next report</h2>
+          <p>Check Codeforces, LeetCode and CodeChef from one .xlsx upload.</p>
+        </div>
+        <a class="cta-btn" href="/">Start tracking</a>
+      </div>
+    </main>
+
+    <footer>
+      <div class="footer-inner">
+        <span>CP Tracker &middot; Codeforces, LeetCode and CodeChef in one report</span>
+        <nav class="footer-links" aria-label="Footer">
+          <a href="/">Home</a>
+          <a href="/guides/track-leetcode-progress">LeetCode Guide</a>
+          <a href="/guides/track-contest-attendance">Contest Attendance Guide</a>
+        </nav>
+      </div>
+    </footer>
+  </body>
+</html>

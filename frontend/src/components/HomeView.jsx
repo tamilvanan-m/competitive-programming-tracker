@@ -383,6 +383,12 @@ export function HomeView({ onNavigate }) {
             >
               Upload &amp; Setup
             </button>
+            <a
+              href="/guides/track-leetcode-progress"
+              className="transition-colors hover:text-ink"
+            >
+              Guides
+            </a>
           </nav>
         </div>
       </footer>

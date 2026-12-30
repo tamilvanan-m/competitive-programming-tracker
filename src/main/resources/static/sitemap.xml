@@ -3,4 +3,10 @@
   <url>
     <loc>https://cptracker.live/</loc>
   </url>
+  <url>
+    <loc>https://cptracker.live/guides/track-leetcode-progress</loc>
+  </url>
+  <url>
+    <loc>https://cptracker.live/guides/track-contest-attendance</loc>
+  </url>
 </urlset>

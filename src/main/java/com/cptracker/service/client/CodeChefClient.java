@@ -849,13 +849,11 @@ public class CodeChefClient {
 
         for (RecentSubmission sub : recent.submissions()) {
             long ts = sub.epochSeconds();
-            if (sub.isRelative() && (Math.abs(ts - start) <= RECENT_UNCERTAIN_MARGIN_SECONDS
-                    || Math.abs(ts - end) <= RECENT_UNCERTAIN_MARGIN_SECONDS)) {
-                anyUncertainBoundary = true;
-                continue;
-            }
-            // Window rule: strictly inside [contest start, contest end] IST; upsolving never counts.
-            if (ts < start || ts > end) {
+            boolean nearBoundary = sub.isRelative() && (Math.abs(ts - start) <= RECENT_UNCERTAIN_MARGIN_SECONDS
+                    || Math.abs(ts - end) <= RECENT_UNCERTAIN_MARGIN_SECONDS);
+            boolean insideWindow = ts >= start && ts <= end;
+            // Skip submissions clearly outside both the contest window and the relative boundary margin.
+            if (!insideWindow && !nearBoundary) {
                 continue;
             }
 
@@ -872,6 +870,11 @@ public class CodeChefClient {
                     : (!problemCodes.isEmpty() && problemCodes.contains(sub.problemCode()));
 
             if (!matchesContest) {
+                continue;
+            }
+
+            if (nearBoundary) {
+                anyUncertainBoundary = true;
                 continue;
             }
 

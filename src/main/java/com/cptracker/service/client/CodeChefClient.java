@@ -78,6 +78,7 @@ public class CodeChefClient {
     private static final long MAX_HONORED_RETRY_AFTER_MS = 120_000L;
     private static final long RECENT_UNCERTAIN_MARGIN_SECONDS = 3_600L;
     private static final long RECENT_PRIMARY_WINDOW_SECONDS = 7L * 86_400L;
+    private static final long PROFILE_FIRST_AFTER_SECONDS = 12L * 3_600L;
 
     private static final DateTimeFormatter RECENT_TIME_FORMAT =
             DateTimeFormatter.ofPattern("hh:mm a dd/MM/yy", Locale.ENGLISH);
@@ -252,14 +253,20 @@ public class CodeChefClient {
             long nowEpoch = Instant.now().getEpochSecond();
             List<ContestSelection> needsProfileFallback = new ArrayList<>();
             List<ContestSelection> recentEligible = new ArrayList<>();
+            Set<String> unpublishedProfileFirstKeys = new HashSet<>();
 
             for (ContestSelection c : contests) {
                 boolean hasWindow = c.startTimeSeconds() > 0 && c.endTimeSeconds() >= c.startTimeSeconds();
                 boolean isRecent = hasWindow && nowEpoch <= c.endTimeSeconds() + RECENT_PRIMARY_WINDOW_SECONDS;
-                if (isRecent && !session.isRecentActivityBlocked()) {
+                boolean olderThan12h = hasWindow && nowEpoch >= c.endTimeSeconds() + PROFILE_FIRST_AFTER_SECONDS;
+                boolean confirmedPublished = session.isContestPublished(c.contestKey());
+                if (isRecent && !session.isRecentActivityBlocked() && !olderThan12h && !confirmedPublished) {
                     recentEligible.add(c);
                 } else {
                     needsProfileFallback.add(c);
+                    if (isRecent && !confirmedPublished) {
+                        unpublishedProfileFirstKeys.add(c.contestKey());
+                    }
                 }
             }
 
@@ -332,24 +339,34 @@ public class CodeChefClient {
                 return out;
             }
 
+            List<ContestSelection> fallbackToRecent = new ArrayList<>();
             for (ContestSelection c : needsProfileFallback) {
                 String code = c.contestCode() != null ? c.contestCode() : "";
                 String name = c.displayTitle();
                 boolean inRatingHistory = matchesContestInRatings(profile.ratingEntries(), code, name);
                 Integer solvedCount = findSolvedCountForContest(profile.solvedByContest(), name);
+                boolean confirmedPublished = session.isContestPublished(c.contestKey());
 
                 if (solvedCount != null) {
+                    session.markContestPublished(c.contestKey());
                     out.put(c.contestKey(), new ContestStudentResult(
                             registerNumber, studentName, handle,
                             "Yes", String.valueOf(solvedCount),
                             inRatingHistory ? "From CodeChef profile" : "From CodeChef solved history"
                     ));
                 } else if (inRatingHistory) {
+                    session.markContestPublished(c.contestKey());
                     out.put(c.contestKey(), new ContestStudentResult(
                             registerNumber, studentName, handle,
                             "Yes", "0", "Attended rated contest (0 solved)"
                     ));
-                } else if (c.endTimeSeconds() > 0 && nowEpoch < c.endTimeSeconds() + 86_400L) {
+                } else if (unpublishedProfileFirstKeys.contains(c.contestKey())
+                        && !session.isRecentActivityBlocked()
+                        && c.endTimeSeconds() > 0 && nowEpoch < c.endTimeSeconds() + 86_400L) {
+                    // 12h-24h window and not yet confirmed published for anyone in this batch:
+                    // fall back to /recent/user rather than wrongly marking No/Pending.
+                    fallbackToRecent.add(c);
+                } else if (c.endTimeSeconds() > 0 && nowEpoch < c.endTimeSeconds() + 86_400L && !confirmedPublished) {
                     out.put(c.contestKey(), new ContestStudentResult(
                             registerNumber, studentName, handle,
                             "Pending", "Pending", CellStatus.INCOMPLETE,
@@ -361,6 +378,42 @@ public class CodeChefClient {
                             registerNumber, studentName, handle,
                             "No", "NA", "Did not participate in contest"
                     ));
+                }
+            }
+
+            if (!fallbackToRecent.isEmpty()) {
+                long earliestStart = fallbackToRecent.stream()
+                        .mapToLong(ContestSelection::startTimeSeconds)
+                        .min()
+                        .orElse(0L);
+                RecentActivityFetch recent = fetchRecentActivity(handle, earliestStart, nowEpoch, session);
+                if (recent.invalidUser()) {
+                    for (ContestSelection c : fallbackToRecent) {
+                        out.put(c.contestKey(), ContestStudentResult.error(
+                                registerNumber, studentName, handle,
+                                CellStatus.INVALID_USER, hintFor(CellStatus.INVALID_USER),
+                                "Username not found on CodeChef"
+                        ));
+                    }
+                } else {
+                    if (recent.blocked()) {
+                        session.markRecentActivityBlocked();
+                    }
+                    for (ContestSelection c : fallbackToRecent) {
+                        ContestStudentResult evaluated = recent.blocked() ? null : evaluateContestFromRecentActivity(
+                                c, recent, registerNumber, studentName, handle, session
+                        );
+                        if (evaluated != null) {
+                            out.put(c.contestKey(), evaluated);
+                        } else {
+                            out.put(c.contestKey(), new ContestStudentResult(
+                                    registerNumber, studentName, handle,
+                                    "Pending", "Pending", CellStatus.INCOMPLETE,
+                                    "Results pending (within 24h)",
+                                    "Contest ended less than 24h ago — check again later"
+                            ));
+                        }
+                    }
                 }
             }
             return out;
@@ -976,8 +1029,14 @@ public class CodeChefClient {
         int status = response.statusCode();
         String body = response.body() != null ? response.body() : "";
 
+        String finalPath = response.finalUri() != null && response.finalUri().getPath() != null
+                ? response.finalUri().getPath()
+                : "";
+        boolean redirectedAwayFromProfile = !finalPath.isEmpty() && !finalPath.startsWith("/users/");
+
         ProfileFetchResult result;
-        if (status == 404 || body.contains("The username specified does not exist")) {
+        if (status == 404 || body.contains("The username specified does not exist")
+                || (status >= 200 && status < 300 && redirectedAwayFromProfile && !isBotChallenge(body))) {
             result = new ProfileFetchResult(false, "", "Username not found on CodeChef", CellStatus.INVALID_USER);
         } else if (status == 403 || status == 429 || isBotChallenge(body)) {
             result = new ProfileFetchResult(false, "", BLOCKED_REASON, CellStatus.BLOCKED);
@@ -1063,7 +1122,7 @@ public class CodeChefClient {
                 }
                 continue;
             }
-            return new DecodedResponse(code, body, waitMs, totalNetworkMs, totalRetryBackoffMs);
+            return new DecodedResponse(code, body, response.uri(), waitMs, totalNetworkMs, totalRetryBackoffMs);
         }
         throw lastIo != null ? lastIo : new IOException("CodeChef request failed");
     }
@@ -1336,6 +1395,7 @@ public class CodeChefClient {
         private final AdaptivePacer pacer;
         private final Map<String, ProfileFetchResult> profileCache;
         private final Map<String, Set<String>> problemCodesCache = new HashMap<>();
+        private final Set<String> publishedContestKeys = java.util.concurrent.ConcurrentHashMap.newKeySet();
         private final int circuitBreakerLimit;
         private final long startedAtMs = System.currentTimeMillis();
         private volatile boolean recentActivityBlocked = false;
@@ -1401,6 +1461,16 @@ public class CodeChefClient {
 
         void markRecentActivityBlocked() {
             this.recentActivityBlocked = true;
+        }
+
+        boolean isContestPublished(String contestKey) {
+            return contestKey != null && publishedContestKeys.contains(contestKey);
+        }
+
+        void markContestPublished(String contestKey) {
+            if (contestKey != null && !contestKey.isBlank()) {
+                publishedContestKeys.add(contestKey);
+            }
         }
 
         void recordWaitMs(long ms) {
@@ -1534,6 +1604,7 @@ public class CodeChefClient {
     private record DecodedResponse(
             int statusCode,
             String body,
+            URI finalUri,
             long waitMs,
             long networkMs,
             long retryBackoffMs
